@@ -99,6 +99,7 @@ func (s *Server) AuditRepo() *audit.Repo { return s.audit }
 func (s *Server) registerRoutes() {
 	s.app.Post(protocol.IngressChatCompletions, s.handleIngress(protocol.IngressChatCompletions))
 	s.app.Post(protocol.IngressAudioTranscriptions, s.handleIngress(protocol.IngressAudioTranscriptions))
+	s.app.Post(protocol.IngressEmbeddings, s.handleIngress(protocol.IngressEmbeddings))
 }
 
 // Start runs the NNG receive loop and HTTP server on a new listener, returning

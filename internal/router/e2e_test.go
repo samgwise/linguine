@@ -82,6 +82,12 @@ func catalogStreamStub(t *testing.T, marker string, models []string) *httptest.S
 			_, _ = io.WriteString(w, `{"text":"`+marker+`"}`)
 			return
 		}
+		if r.URL.Path == "/v1/embeddings" {
+			// Embeddings answer as buffered JSON, not SSE.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"data":[{"embedding":[0.1,0.2],"index":0}],"model":"`+marker+`"}`)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
@@ -250,6 +256,58 @@ func TestE2ETranscriptionRouting(t *testing.T) {
 	}
 	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "node-whisper") {
 		t.Errorf("transcription: got %d %q, want 200 served by node-whisper", resp.StatusCode, body)
+	}
+}
+
+// TestE2EEmbeddingsRouting proves the embeddings ingress routes by the JSON
+// model field and replies as buffered JSON.
+func TestE2EEmbeddingsRouting(t *testing.T) {
+	h := setup(t, 0)
+	h.startCatalogDaemon(t, "node-llama", []string{"llama-3.1-8b"})
+	h.startCatalogDaemon(t, "node-whisper", []string{"whisper-large-v3"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ln, err := h.server.Start(ctx)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer h.server.Shutdown()
+	base := "http://" + ln.Addr().String()
+
+	// Wait until the fleet is registered via a chat request.
+	waitResp := waitForWorker(t, h, base+"/v1/chat/completions", `{"model":"llama-3.1-8b","stream":true}`)
+	waitResp.Body.Close()
+
+	post := func(body string) (*http.Response, string) {
+		t.Helper()
+		req, err := http.NewRequest("POST", base+"/v1/embeddings", strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+h.key)
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatalf("embeddings request: %v", err)
+		}
+		defer resp.Body.Close()
+		b, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read body: %v", err)
+		}
+		return resp, string(b)
+	}
+
+	resp, body := post(`{"model":"llama-3.1-8b","input":"hi"}`)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(body, "node-llama") {
+		t.Errorf("embeddings: got %d %q, want 200 served by node-llama", resp.StatusCode, body)
+	}
+
+	// An unclaimed model is refused by the shared handler with the specific
+	// 503 message.
+	resp2, body2 := post(`{"model":"gpt-4o","input":"hi"}`)
+	if resp2.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body2, "no worker serving model") {
+		t.Errorf("unclaimed embeddings model: got %d %q, want 503 with a no-worker-serving message", resp2.StatusCode, body2)
 	}
 }
 

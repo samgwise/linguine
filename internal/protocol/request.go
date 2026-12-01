@@ -15,6 +15,7 @@ import (
 const (
 	IngressChatCompletions     = "/v1/chat/completions"
 	IngressAudioTranscriptions = "/v1/audio/transcriptions"
+	IngressEmbeddings          = "/v1/embeddings"
 )
 
 // ParseModel extracts the "model" field from an OpenAI-style JSON request

@@ -63,6 +63,9 @@ func TestRequestModelByPath(t *testing.T) {
 	if got := RequestModel(IngressAudioTranscriptions, ctype, formBody); got != "whisper-large-v3" {
 		t.Errorf("transcription model: got %q want whisper-large-v3", got)
 	}
+	if got := RequestModel(IngressEmbeddings, "application/json", jsonBody); got != "llama-3.1-8b" {
+		t.Errorf("embeddings model: got %q want llama-3.1-8b", got)
+	}
 	// A JSON body on the audio path must not be misparsed.
 	if got := RequestModel(IngressAudioTranscriptions, "application/json", jsonBody); got != "" {
 		t.Errorf("JSON body on the audio path: got %q want empty", got)
