@@ -6,6 +6,7 @@ import (
 	"log"
 	"slices"
 	"sync"
+	"time"
 )
 
 // Config describes one managed resource at registration time.
@@ -37,6 +38,18 @@ type managed struct {
 	state State
 	// detail explains the current state when it is failed or blocked.
 	detail string
+	// flight, when non-nil, is the lifecycle transition currently running
+	// for this resource. Concurrent callers join it instead of starting a
+	// second one — activation deduplication for cold resources.
+	flight *flight
+}
+
+// flight tracks one in-flight lifecycle transition. Waiters block on done
+// and read err after it closes (the close happens after err is set, so the
+// channel close is the happens-before edge).
+type flight struct {
+	done chan struct{}
+	err  error
 }
 
 // Manager is the worker-side registry of configured resources. It owns each
@@ -127,4 +140,199 @@ func (m *Manager) Snapshot() []Entry {
 		})
 	}
 	return out
+}
+
+// setState records a transition, logging it so lifecycle changes are
+// visible in the worker log. The Manager's mutex must be held.
+func (m *Manager) setState(r *managed, to State, detail string) {
+	if r.state == to && r.detail == detail {
+		return
+	}
+	from := r.state
+	r.state = to
+	r.detail = detail
+	log.Printf("[resource] %s: %s -> %s%s", r.cfg.Name, from, to, detailSuffix(detail))
+}
+
+func detailSuffix(detail string) string {
+	if detail == "" {
+		return ""
+	}
+	return " (" + detail + ")"
+}
+
+// Activate brings the named resource to ready, sharing a single activation
+// across concurrent callers: requests arriving while an activation is under
+// way join it rather than starting a second one. It is a no-op when the
+// resource is already ready. A failure marks the resource failed with the
+// error as detail; recovery is a later successful activation or inspection.
+func (m *Manager) Activate(ctx context.Context, name string) error {
+	m.mu.Lock()
+	r, ok := m.res[name]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("resource: activate: unknown resource %q", name)
+	}
+	if f := r.flight; f != nil {
+		m.mu.Unlock()
+		return m.join(ctx, name, f)
+	}
+	switch r.state {
+	case StateReady:
+		m.mu.Unlock()
+		return nil
+	case StateStarting, StateStopping, StateDraining:
+		m.mu.Unlock()
+		return fmt.Errorf("resource: %s is %s; activation unavailable", name, r.state)
+	case StateBlocked:
+		detail := r.detail
+		m.mu.Unlock()
+		return fmt.Errorf("resource: %s is blocked after a failure: %s", name, detail)
+	}
+	// Cold or failed: start an activation flight.
+	f := &flight{done: make(chan struct{})}
+	r.flight = f
+	m.setState(r, StateStarting, "")
+	driver := r.cfg.Driver
+	m.mu.Unlock()
+
+	err := driver.Activate(ctx)
+
+	m.mu.Lock()
+	r.flight = nil
+	if err != nil {
+		m.setState(r, StateFailed, err.Error())
+		f.err = fmt.Errorf("activate resource %q: %w", name, err)
+	} else {
+		m.setState(r, StateReady, "")
+	}
+	m.mu.Unlock()
+	close(f.done)
+	return f.err
+}
+
+// join waits for an in-flight transition and returns its result.
+func (m *Manager) join(ctx context.Context, name string, f *flight) error {
+	select {
+	case <-f.done:
+		return f.err
+	case <-ctx.Done():
+		return fmt.Errorf("resource: %s: waiting for transition: %w", name, ctx.Err())
+	}
+}
+
+// Deactivate stops the named resource. It is a no-op when the resource is
+// already cold. Draining (waiting out in-flight requests) arrives with the
+// eviction work; this path serves explicit shutdown.
+func (m *Manager) Deactivate(ctx context.Context, name string) error {
+	m.mu.Lock()
+	r, ok := m.res[name]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("resource: deactivate: unknown resource %q", name)
+	}
+	if f := r.flight; f != nil {
+		m.mu.Unlock()
+		return m.join(ctx, name, f)
+	}
+	switch r.state {
+	case StateCold:
+		m.mu.Unlock()
+		return nil
+	case StateReady:
+		// Fall through to the stop path below.
+	default:
+		m.mu.Unlock()
+		return fmt.Errorf("resource: %s is %s; deactivation unavailable", name, r.state)
+	}
+	f := &flight{done: make(chan struct{})}
+	r.flight = f
+	m.setState(r, StateStopping, "")
+	driver := r.cfg.Driver
+	m.mu.Unlock()
+
+	err := driver.Deactivate(ctx)
+
+	m.mu.Lock()
+	r.flight = nil
+	if err != nil {
+		m.setState(r, StateFailed, err.Error())
+		f.err = fmt.Errorf("deactivate resource %q: %w", name, err)
+	} else {
+		m.setState(r, StateCold, "")
+	}
+	m.mu.Unlock()
+	close(f.done)
+	return f.err
+}
+
+// Reconcile adopts the resource's actual state as reported by its driver,
+// unless a lifecycle transition is under way. It backs startup adoption
+// (an already-running service becomes ready) and the periodic inspection
+// loop that catches out-of-band changes.
+func (m *Manager) Reconcile(ctx context.Context, name string) {
+	m.mu.Lock()
+	r, ok := m.res[name]
+	if !ok || r.flight != nil {
+		m.mu.Unlock()
+		return
+	}
+	driver := r.cfg.Driver
+	wasReady := r.state == StateReady
+	m.mu.Unlock()
+
+	state, err := driver.Inspect(ctx)
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if r.flight != nil {
+		return // a transition started while we inspected
+	}
+	if err != nil {
+		// An inspection failure must not clobber a good state: log it and
+		// leave the state alone.
+		log.Printf("[resource] %s: inspection failed: %v", name, err)
+		return
+	}
+	if wasReady && state == StateCold && !hasStatusCommand(driver) {
+		// A probe-only "cold" reading can be transient (a flapping probe
+		// against a busy service); only demote a ready resource when the
+		// driver has a Status command, whose non-zero exit is a positive
+		// not-running signal.
+		return
+	}
+	m.setState(r, state, "")
+}
+
+// hasStatusCommand reports whether the driver checks running-ness via a
+// status command (rather than a readiness probe alone).
+func hasStatusCommand(driver Driver) bool {
+	e, ok := driver.(*Exec)
+	return ok && len(e.cfg.Status) > 0
+}
+
+// ReconcileAll inspects every resource once.
+func (m *Manager) ReconcileAll(ctx context.Context) {
+	m.mu.Lock()
+	names := slices.Clone(m.order)
+	m.mu.Unlock()
+	for _, name := range names {
+		m.Reconcile(ctx, name)
+	}
+}
+
+// Run inspects every resource on a ticker until ctx is cancelled. It is
+// non-blocking; the first inspection happens immediately.
+func (m *Manager) Run(ctx context.Context, interval time.Duration) {
+	m.ReconcileAll(ctx)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			m.ReconcileAll(ctx)
+		}
+	}
 }

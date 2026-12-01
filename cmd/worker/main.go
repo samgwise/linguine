@@ -14,6 +14,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/samgw/linguine/internal/catalog"
 	"github.com/samgw/linguine/internal/config"
@@ -27,6 +28,11 @@ import (
 // (short SHA for main builds, tag name for v* releases); local builds report
 // "dev".
 var version = "dev"
+
+// resourceInspectInterval is how often the worker re-inspects its managed
+// resources. It is deliberately slower than heartbeats: inspection runs
+// lifecycle commands, and out-of-band changes are rare.
+const resourceInspectInterval = 15 * time.Second
 
 func main() {
 	fs := flag.NewFlagSet("worker", flag.ExitOnError)
@@ -80,7 +86,14 @@ func main() {
 		case config.ResourceDriverUnmanaged:
 			drv = resource.Unmanaged{}
 		case config.ResourceDriverExec:
-			log.Fatalf("resource %s: exec driver support is not implemented yet", rc.Name)
+			drv = resource.NewExec(resource.ExecConfig{
+				Start:          rc.Start,
+				Stop:           rc.Stop,
+				Status:         rc.Status,
+				ReadyURL:       rc.ReadyURL,
+				ReadyCmd:       rc.ReadyCmd,
+				StartupTimeout: rc.StartupTimeout.D(),
+			})
 		default:
 			log.Fatalf("resource %s: unknown driver %q", rc.Name, rc.Driver)
 		}
@@ -101,6 +114,13 @@ func main() {
 		if err := manager.Register(ctx, resource.Config{Name: rc.Name, Driver: drv, Models: models}); err != nil {
 			log.Fatalf("register resource %s: %v", rc.Name, err)
 		}
+	}
+
+	// Reconcile resource state periodically so out-of-band changes (a
+	// supervisor restarting a unit, an operator stopping a service) are
+	// adopted and reflected in heartbeats.
+	if len(resources) > 0 {
+		go manager.Run(ctx, resourceInspectInterval)
 	}
 
 	var meshTLS *tls.Config
