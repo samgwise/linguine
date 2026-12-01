@@ -3,7 +3,9 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 )
 
 func writeTOML(t *testing.T, name, content string) string {
@@ -279,5 +281,192 @@ func TestWorkerValidateRequiresAnEngine(t *testing.T) {
 	}
 	if err := cfg.Validate(); err == nil {
 		t.Error("expected validation error with no engine configured")
+	}
+}
+
+// resourceOnlyConfig is a valid worker configuration whose engines all live
+// under [[resources]] — the [[resources]]-only deployment shape.
+func resourceOnlyConfig() *WorkerConfig {
+	return &WorkerConfig{
+		NodeID:          "node-1",
+		EnrollmentToken: "tok",
+		Router:          WorkerRouterConfig{NNGAddr: "wss://r:9000/mesh"},
+		Resources: []WorkerResourceConfig{
+			{
+				Name: "ollama",
+				Engines: []WorkerEngineConfig{
+					{URL: "http://127.0.0.1:11434/v1/chat/completions"},
+				},
+			},
+		},
+	}
+}
+
+func TestWorkerResourcesSatisfyTheEngineRequirement(t *testing.T) {
+	cfg := resourceOnlyConfig()
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("a resource-only worker should validate: %v", err)
+	}
+}
+
+func TestWorkerEffectiveResourcesDefaultsAndNaming(t *testing.T) {
+	cfg := resourceOnlyConfig()
+	got, err := cfg.EffectiveResources()
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("resources: got %d want 1", len(got))
+	}
+	r := got[0]
+	if r.Driver != ResourceDriverUnmanaged {
+		t.Errorf("driver default: got %q want unmanaged", r.Driver)
+	}
+	if r.Engines[0].Name != "ollama-1" {
+		t.Errorf("engine name default: got %q want ollama-1", r.Engines[0].Name)
+	}
+	if r.StartupTimeout != defaultResourceStartupTimeout || r.ReadyTimeout != defaultResourceReadyTimeout || r.ShutdownTimeout != defaultResourceShutdownTimeout {
+		t.Errorf("timeout defaults not applied: %+v", r)
+	}
+	if r.BackoffInitial != defaultResourceBackoffInitial || r.BackoffMax != defaultResourceBackoffMax {
+		t.Errorf("backoff defaults not applied: %+v", r)
+	}
+}
+
+func TestWorkerEffectiveResourcesExecDefaultsReadinessToFirstEngine(t *testing.T) {
+	cfg := resourceOnlyConfig()
+	cfg.Resources[0].Driver = ResourceDriverExec
+	cfg.Resources[0].Start = []string{"systemctl", "--user", "start", "ollama"}
+	got, err := cfg.EffectiveResources()
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	want := "http://127.0.0.1:11434/v1/models"
+	if got[0].ReadyURL != want {
+		t.Errorf("derived ready_url: got %q want %q", got[0].ReadyURL, want)
+	}
+}
+
+func TestWorkerEffectiveResourcesRejectsInvalidSetups(t *testing.T) {
+	cases := map[string]func(*WorkerConfig){
+		"missing name": func(c *WorkerConfig) { c.Resources[0].Name = "" },
+		"unknown driver": func(c *WorkerConfig) {
+			c.Resources[0].Driver = "kubernetes"
+		},
+		"exec without start": func(c *WorkerConfig) {
+			c.Resources[0].Driver = ResourceDriverExec
+		},
+		"exec with empty argument": func(c *WorkerConfig) {
+			c.Resources[0].Driver = ResourceDriverExec
+			c.Resources[0].Start = []string{"systemctl", ""}
+		},
+		"no engines": func(c *WorkerConfig) {
+			c.Resources[0].Engines = nil
+		},
+		"engine without url": func(c *WorkerConfig) {
+			c.Resources[0].Engines[0].URL = ""
+		},
+		"engine name collides with top-level engine": func(c *WorkerConfig) {
+			c.Engine = WorkerEngineConfig{Name: "clash", URL: "http://a:8080/v1/chat/completions"}
+			c.Resources[0].Engines[0].Name = "clash"
+		},
+		"unknown conflict target": func(c *WorkerConfig) {
+			c.Resources[0].ConflictsWith = []string{"ghost"}
+		},
+		"duplicate resource names": func(c *WorkerConfig) {
+			c.Resources = append(c.Resources, c.Resources[0])
+		},
+	}
+	for name, mutate := range cases {
+		cfg := resourceOnlyConfig()
+		mutate(cfg)
+		if _, err := cfg.EffectiveResources(); err == nil {
+			t.Errorf("%s: expected validation error", name)
+		}
+	}
+}
+
+func TestWorkerEffectiveResourcesAcceptsMutualConflicts(t *testing.T) {
+	cfg := resourceOnlyConfig()
+	cfg.Resources[0].ConflictsWith = []string{"big-moe"}
+	cfg.Resources = append(cfg.Resources, WorkerResourceConfig{
+		Name:          "big-moe",
+		ConflictsWith: []string{"ollama"},
+		Engines: []WorkerEngineConfig{
+			{URL: "http://127.0.0.1:8082/v1/chat/completions"},
+		},
+	})
+	got, err := cfg.EffectiveResources()
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("resources: got %d want 2", len(got))
+	}
+}
+
+func TestWorkerResourcesTOMLParses(t *testing.T) {
+	path := writeTOML(t, "worker.toml", `
+node_id = "node-1"
+enrollment_token = "tok"
+router.nng_addr = "wss://r:9000/mesh"
+
+[[resources]]
+name = "whisper"
+driver = "exec"
+start = ["systemctl", "--user", "start", "whisper-server"]
+stop = ["systemctl", "--user", "stop", "whisper-server"]
+startup_timeout = "60s"
+idle_evict_after = "30m"
+min_residency = "5m"
+conflicts_with = ["big-moe"]
+exclusive = false
+vram_mb = 8192
+gpus = [1]
+
+[[resources.engines]]
+name = "whisper"
+url = "http://127.0.0.1:8081/v1/chat/completions"
+serves = ["whisper-large-v3-turbo"]
+
+[[resources]]
+name = "big-moe"
+driver = "unmanaged"
+
+[[resources.engines]]
+url = "http://127.0.0.1:8082/v1/chat/completions"
+`)
+	cfg, err := LoadWorker(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	got, err := cfg.EffectiveResources()
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	whisper := got[0]
+	if whisper.Name != "whisper" || whisper.Driver != ResourceDriverExec {
+		t.Errorf("whisper header: got %+v", whisper)
+	}
+	if whisper.Start[0] != "systemctl" || len(whisper.Stop) != 4 {
+		t.Errorf("exec commands: start=%v stop=%v", whisper.Start, whisper.Stop)
+	}
+	if whisper.StartupTimeout.D() != 60*time.Second {
+		t.Errorf("startup_timeout: got %v want 60s", whisper.StartupTimeout)
+	}
+	if whisper.IdleEvictAfter.D() != 30*time.Minute || whisper.MinResidency.D() != 5*time.Minute {
+		t.Errorf("eviction policy: got %v/%v", whisper.IdleEvictAfter, whisper.MinResidency)
+	}
+	if !slices.Equal(whisper.ConflictsWith, []string{"big-moe"}) {
+		t.Errorf("conflicts_with: got %v", whisper.ConflictsWith)
+	}
+	if whisper.VRAMMB != 8192 || !slices.Equal(whisper.GPUs, []int{1}) {
+		t.Errorf("hardware: vram=%d gpus=%v", whisper.VRAMMB, whisper.GPUs)
+	}
+	if whisper.Engines[0].Serves[0] != "whisper-large-v3-turbo" {
+		t.Errorf("serves: got %v", whisper.Engines[0].Serves)
+	}
+	if got[1].Driver != ResourceDriverUnmanaged {
+		t.Errorf("big-moe driver: got %q", got[1].Driver)
 	}
 }

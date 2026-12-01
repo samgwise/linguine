@@ -27,11 +27,26 @@ const (
 	AckReasonInternal   = "internal"    // router-side storage or enrolment lookup failure
 )
 
-// CatalogEntry is one model a worker claims to serve, attributed to the
-// provider (the worker's configured engine name) advertising it.
+// CatalogEntry is one model a worker claims to serve right now, attributed
+// to the provider (the worker's configured engine name) advertising it.
 type CatalogEntry struct {
 	Name     string `json:"name"`
 	Provider string `json:"provider"`
+}
+
+// ResourceEntry is one managed resource a worker advertises in its
+// heartbeat: a service with a lifecycle that may or may not be running.
+// State uses the worker's lifecycle vocabulary (cold, starting, ready,
+// draining, stopping, blocked, failed); Models lists the capabilities the
+// resource claims regardless of state, so the router can tell which models
+// would become available by activating it; Detail carries a human-readable
+// explanation (e.g. an activation failure reason).
+type ResourceEntry struct {
+	Name     string   `json:"name"`
+	State    string   `json:"state"`
+	Provider string   `json:"provider,omitempty"`
+	Models   []string `json:"models,omitempty"`
+	Detail   string   `json:"detail,omitempty"`
 }
 
 // Heartbeat is the control payload a worker sends to the router to announce
@@ -44,18 +59,19 @@ type CatalogEntry struct {
 // PinnedSessions) are carried from Phase 1a but stay zero/nil until Phase 2
 // session affinity activates them.
 type Heartbeat struct {
-	NodeID              string         `json:"node_id"`
-	EnrollmentToken     string         `json:"enrollment_token"`
-	ConnectionState     string         `json:"connection_state,omitempty"`
-	ActiveModel         string         `json:"active_model,omitempty"`
-	Catalog             []CatalogEntry `json:"catalog,omitempty"`
-	VRAMTotalMB         uint64         `json:"vram_total_mb,omitempty"`
-	VRAMFreeMB          uint64         `json:"vram_free_mb,omitempty"`
-	ActiveRequests      int            `json:"active_requests,omitempty"`
-	EstimatedTPS        float64        `json:"estimated_tps,omitempty"`
-	ActiveConversations int            `json:"active_conversations,omitempty"` // Phase 2: zero in 1a
-	CachedTokens        int            `json:"cached_tokens,omitempty"`        // Phase 2: zero in 1a
-	PinnedSessions      []string       `json:"pinned_sessions,omitempty"`      // Phase 2: nil in 1a
+	NodeID              string          `json:"node_id"`
+	EnrollmentToken     string          `json:"enrollment_token"`
+	ConnectionState     string          `json:"connection_state,omitempty"`
+	ActiveModel         string          `json:"active_model,omitempty"`
+	Catalog             []CatalogEntry  `json:"catalog,omitempty"`
+	Resources           []ResourceEntry `json:"resources,omitempty"`
+	VRAMTotalMB         uint64          `json:"vram_total_mb,omitempty"`
+	VRAMFreeMB          uint64          `json:"vram_free_mb,omitempty"`
+	ActiveRequests      int             `json:"active_requests,omitempty"`
+	EstimatedTPS        float64         `json:"estimated_tps,omitempty"`
+	ActiveConversations int             `json:"active_conversations,omitempty"` // Phase 2: zero in 1a
+	CachedTokens        int             `json:"cached_tokens,omitempty"`        // Phase 2: zero in 1a
+	PinnedSessions      []string        `json:"pinned_sessions,omitempty"`      // Phase 2: nil in 1a
 }
 
 // HeartbeatAck is the router's reply to a heartbeat, sent on the same pipe the

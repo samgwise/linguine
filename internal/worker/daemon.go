@@ -16,6 +16,7 @@ import (
 
 	"github.com/samgw/linguine/internal/mesh"
 	"github.com/samgw/linguine/internal/protocol"
+	"github.com/samgw/linguine/internal/resource"
 )
 
 // DefaultHeartbeatInterval is the gap between worker heartbeats once
@@ -47,8 +48,9 @@ type Daemon struct {
 	activeModel       string
 	heartbeatInterval time.Duration
 	activeRequests    atomic.Int64
-	tlsConfig         *tls.Config // nil for ws:// or inproc://
-	proxyURL          string      // empty -> HTTP_PROXY/HTTPS_PROXY env
+	tlsConfig         *tls.Config       // nil for ws:// or inproc://
+	proxyURL          string            // empty -> HTTP_PROXY/HTTPS_PROXY env
+	resources         *resource.Manager // managed resources; nil = none configured
 
 	mu sync.Mutex
 	// state is the worker's view of its own connection (ConnState*).
@@ -102,6 +104,18 @@ func WithTLSConfig(cfg *tls.Config) Option {
 // environment variables.
 func WithProxyURL(u string) Option {
 	return func(dn *Daemon) { dn.proxyURL = u }
+}
+
+// WithResourceManager wires a managed-resource manager: the daemon reports
+// resource lifecycle states in its heartbeats, and the engine registry gates
+// resource-bound engines on readiness. Call during setup, before Run.
+func WithResourceManager(m *resource.Manager) Option {
+	return func(dn *Daemon) {
+		dn.resources = m
+		if dn.engines != nil {
+			dn.engines = dn.engines.WithResources(m)
+		}
+	}
 }
 
 // NewDaemon creates a worker daemon. The NNG socket is created here.
@@ -226,6 +240,9 @@ func (d *Daemon) sendHeartbeat() {
 		if hb.ActiveModel == "" {
 			hb.ActiveModel = cat[0].Name
 		}
+	}
+	if entries := d.engines.ResourceEntries(); len(entries) > 0 {
+		hb.Resources = entries
 	}
 	payload, err := json.Marshal(hb)
 	if err != nil {

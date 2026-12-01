@@ -19,6 +19,7 @@ import (
 	"github.com/samgw/linguine/internal/config"
 	"github.com/samgw/linguine/internal/engine"
 	"github.com/samgw/linguine/internal/mesh"
+	"github.com/samgw/linguine/internal/resource"
 	"github.com/samgw/linguine/internal/worker"
 )
 
@@ -48,9 +49,15 @@ func main() {
 	if err != nil {
 		log.Fatalf("resolve engines: %v", err)
 	}
+	resources, err := cfg.EffectiveResources()
+	if err != nil {
+		log.Fatalf("resolve resources: %v", err)
+	}
 	// One proxy engine and catalog probe per configured provider. The probe
 	// needs the engine base URL (it appends /v1/models); strip the
-	// /v1/chat/completions suffix from each configured engine URL.
+	// /v1/chat/completions suffix from each configured engine URL. Probes for
+	// resource-bound engines simply fail while their resource is cold; they
+	// pick the service up as soon as it is running.
 	var registered []worker.RegisteredEngine
 	for _, e := range engines {
 		baseURL := strings.TrimSuffix(e.URL, "/v1/chat/completions")
@@ -64,6 +71,38 @@ func main() {
 		})
 	}
 
+	// Managed resources: register each with its lifecycle driver, then its
+	// engines, gated by the resource's readiness in the engine registry.
+	manager := resource.NewManager()
+	for _, rc := range resources {
+		var drv resource.Driver
+		switch rc.Driver {
+		case config.ResourceDriverUnmanaged:
+			drv = resource.Unmanaged{}
+		case config.ResourceDriverExec:
+			log.Fatalf("resource %s: exec driver support is not implemented yet", rc.Name)
+		default:
+			log.Fatalf("resource %s: unknown driver %q", rc.Name, rc.Driver)
+		}
+		models := make([]string, 0, len(rc.Engines))
+		for _, ec := range rc.Engines {
+			baseURL := strings.TrimSuffix(ec.URL, "/v1/chat/completions")
+			probe := catalog.NewProbe(baseURL)
+			go probe.Run(ctx)
+			models = append(models, ec.Serves...)
+			registered = append(registered, worker.RegisteredEngine{
+				Name:     ec.Name,
+				Engine:   engine.NewProxyEngine(ec.URL),
+				Probe:    probe,
+				Serves:   ec.Serves,
+				Resource: rc.Name,
+			})
+		}
+		if err := manager.Register(ctx, resource.Config{Name: rc.Name, Driver: drv, Models: models}); err != nil {
+			log.Fatalf("register resource %s: %v", rc.Name, err)
+		}
+	}
+
 	var meshTLS *tls.Config
 	if strings.HasPrefix(cfg.Router.NNGAddr, "wss://") {
 		meshTLS, err = mesh.ClientTLSConfig(cfg.Router.TLSCAFile, meshServerName(cfg.Router.NNGAddr), cfg.Router.TLSFingerprint)
@@ -73,7 +112,8 @@ func main() {
 	}
 	d, err := worker.NewDaemon(cfg.Router.NNGAddr, cfg.NodeID, cfg.EnrollmentToken, worker.NewEngineRegistry(registered...),
 		worker.WithTLSConfig(meshTLS),
-		worker.WithProxyURL(cfg.Router.HTTPProxy))
+		worker.WithProxyURL(cfg.Router.HTTPProxy),
+		worker.WithResourceManager(manager))
 	if err != nil {
 		log.Fatalf("create daemon: %v", err)
 	}

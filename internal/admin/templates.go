@@ -36,8 +36,9 @@ var funcMap = template.FuncMap{
 		}
 		return strings.Join(labels, ", ")
 	},
-	"lower":  strings.ToLower,
-	"orDash": orDash,
+	"joinStrings": func(xs []string) string { return strings.Join(xs, ", ") },
+	"lower":       strings.ToLower,
+	"orDash":      orDash,
 	// never reports whether a token's expiry is so far in the future that it
 	// is effectively non-expiring (EnrollmentRepo stores 100 years out for
 	// ttl == 0 rather than a NULL expiry).
@@ -81,6 +82,11 @@ td { font-variant-numeric: tabular-nums; }
 .status.active { background: #dafbe1; color: #1a7f37; }
 .status.revoked { background: #ffebe9; color: #cf222e; }
 .status.expired { background: #eff1f3; color: #57606a; }
+/* Managed resource lifecycle states. */
+.status.ready { background: #dafbe1; color: #1a7f37; }
+.status.cold { background: #eff1f3; color: #57606a; }
+.status.starting, .status.draining, .status.blocked { background: #fff8c5; color: #9a6700; }
+.status.stopping, .status.failed { background: #ffebe9; color: #cf222e; }
 .error { background: #ffebe9; border: 1px solid #ff818266; color: #cf222e; border-radius: 8px; padding: 10px 14px; margin-bottom: 16px; }
 .key-reveal { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 14px 16px; word-break: break-all; user-select: all; }
 .card { background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 20px; margin-bottom: 20px; }
@@ -354,6 +360,17 @@ const nodeDetailSource = `{{define "content"}}
 <tr><th>Last heartbeat</th><td>{{.N.LastHeartbeat | fmtTime}}</td></tr>
 </tbody></table></div>
 <div class="card"><h2>Catalog</h2><p>{{.N.Catalog | joinCatalog}}</p></div>
+<div class="card"><h2>Managed resources</h2>
+{{- if not .N.Resources}}
+<p class="muted">No managed resources advertised.</p>
+{{- end}}
+{{- if .N.Resources}}
+<table><thead><tr><th>Resource</th><th>State</th><th>Provider</th><th>Models</th><th>Detail</th></tr></thead><tbody>
+{{range .N.Resources}}
+<tr><td>{{.Name}}</td><td><span class="status {{.State}}">{{.State}}</span></td><td>{{.Provider | orDash}}</td><td>{{.Models | joinStrings}}</td><td>{{.Detail | orDash}}</td></tr>
+{{- end}}
+</tbody></table>
+{{- end}}</div>
 {{end}}`
 
 const auditSource = `{{define "content"}}

@@ -3,6 +3,7 @@ package router
 import (
 	"database/sql"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -24,6 +25,10 @@ type nodeEntry struct {
 	connectionState string
 	activeModel     string
 	catalog         []protocol.CatalogEntry
+	// resources is the worker's managed-resource advertisement from its
+	// latest heartbeat: lifecycle state and claimed capabilities per
+	// resource. Volatile telemetry — in-memory only.
+	resources []protocol.ResourceEntry
 
 	// Volatile telemetry — in-memory only.
 	vramTotalMB         uint64
@@ -197,8 +202,34 @@ func catalogChanged(a, b []protocol.CatalogEntry) bool {
 	return false
 }
 
+// resourceClaim indexes one resource's advertisement for catalog tagging.
+type resourceClaim struct {
+	name     string
+	state    string
+	provider string
+}
+
+// resourceClaims maps each model a heartbeat's resources claim to its
+// claiming resource. The first resource claiming a model wins, mirroring the
+// catalog's collision rule.
+func resourceClaims(resources []protocol.ResourceEntry) map[string]resourceClaim {
+	out := make(map[string]resourceClaim)
+	for _, r := range resources {
+		for _, m := range r.Models {
+			if _, ok := out[m]; !ok {
+				out[m] = resourceClaim{name: r.Name, state: r.State, provider: r.Provider}
+			}
+		}
+	}
+	return out
+}
+
 // syncCatalog replaces the node's rows in node_model_catalogs and records the
-// synced set so we only rewrite when the catalog actually changes.
+// synced set so we only rewrite when the catalog actually changes. Rows carry
+// the claiming resource and its lifecycle state where one exists: hot rows
+// keep their engine provider attribution, and cold capabilities (claimed by a
+// resource that is not ready) gain rows of their own so the dashboard can
+// show demand-activatable models.
 func (r *nodeRegistry) syncCatalog(e *nodeEntry) {
 	tx, err := r.db.Begin()
 	if err != nil {
@@ -210,15 +241,53 @@ func (r *nodeRegistry) syncCatalog(e *nodeEntry) {
 		fmt.Printf("[router] sync catalog delete: %v\n", err)
 		return
 	}
-	for _, m := range e.catalog {
-		if _, err := tx.Exec(
-			`INSERT INTO node_model_catalogs (node_id, provider, model_name) VALUES (?, ?, ?)`,
-			e.id, m.Provider, m.Name,
-		); err != nil {
-			_ = tx.Rollback()
-			fmt.Printf("[router] sync catalog insert: %v\n", err)
-			return
+	insert := func(provider, model string, claim resourceClaim) bool {
+		var resource, state interface{}
+		if claim.name != "" {
+			resource = claim.name
 		}
+		if claim.state != "" {
+			state = claim.state
+		}
+		if _, err := tx.Exec(
+			`INSERT INTO node_model_catalogs (node_id, provider, model_name, resource, state) VALUES (?, ?, ?, ?, ?)`,
+			e.id, provider, model, resource, state,
+		); err != nil {
+			fmt.Printf("[router] sync catalog insert: %v\n", err)
+			return false
+		}
+		return true
+	}
+	claims := resourceClaims(e.resources)
+	seen := make(map[string]bool, len(e.catalog))
+	ok := true
+	for _, m := range e.catalog {
+		if !insert(m.Provider, m.Name, claims[m.Name]) {
+			ok = false
+			break
+		}
+		seen[m.Name] = true
+	}
+	if ok {
+		// Cold capabilities that no hot row already covers, in a stable order
+		// so repeated syncs write identical row sets.
+		cold := make([]string, 0, len(claims))
+		for model := range claims {
+			if !seen[model] {
+				cold = append(cold, model)
+			}
+		}
+		slices.Sort(cold)
+		for _, model := range cold {
+			if !insert(claims[model].provider, model, claims[model]) {
+				ok = false
+				break
+			}
+		}
+	}
+	if !ok {
+		_ = tx.Rollback()
+		return
 	}
 	if err := tx.Commit(); err != nil {
 		fmt.Printf("[router] sync catalog commit: %v\n", err)
@@ -307,6 +376,25 @@ func catalogView(entries []protocol.CatalogEntry) []fleet.CatalogEntry {
 	return out
 }
 
+// resourceViews converts a heartbeat's resource entries into the dashboard's
+// view type.
+func resourceViews(entries []protocol.ResourceEntry) []fleet.ResourceView {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]fleet.ResourceView, 0, len(entries))
+	for _, r := range entries {
+		out = append(out, fleet.ResourceView{
+			Name:     r.Name,
+			State:    r.State,
+			Provider: r.Provider,
+			Models:   r.Models,
+			Detail:   r.Detail,
+		})
+	}
+	return out
+}
+
 // NodesSnapshot returns a public view of all current nodes for the admin
 // dashboard. The slice is ordered by insertion.
 func (s *Server) NodesSnapshot() []fleet.NodeView {
@@ -329,6 +417,7 @@ func (s *Server) NodesSnapshot() []fleet.NodeView {
 			ConnectionState: e.connectionState,
 			ActiveModel:     e.activeModel,
 			Catalog:         catalogView(e.catalog),
+			Resources:       resourceViews(e.resources),
 			VRAMTotalMB:     e.vramTotalMB,
 			VRAMFreeMB:      e.vramFreeMB,
 			ActiveRequests:  e.activeRequests,

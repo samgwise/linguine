@@ -232,6 +232,7 @@ func (s *Server) handleHeartbeat(pipe mesh.PipeID, env *protocol.Envelope) {
 		connectionState:     hb.ConnectionState,
 		activeModel:         hb.ActiveModel,
 		catalog:             hb.Catalog,
+		resources:           hb.Resources,
 		vramTotalMB:         hb.VRAMTotalMB,
 		vramFreeMB:          hb.VRAMFreeMB,
 		activeRequests:      hb.ActiveRequests,

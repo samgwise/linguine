@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/pelletier/go-toml/v2"
 )
@@ -154,13 +155,99 @@ type WorkerEngineConfig struct {
 	Serves []string `toml:"serves"` // exact model names; empty = serve whatever the probe reports
 }
 
+// Duration wraps time.Duration so TOML values can be written as strings
+// ("90s", "5m"): TOML has no native duration type and go-toml decodes only
+// integers (nanoseconds), which no operator should have to write.
+type Duration time.Duration
+
+// UnmarshalText implements encoding.TextUnmarshaler.
+func (d *Duration) UnmarshalText(text []byte) error {
+	v, err := time.ParseDuration(string(text))
+	if err != nil {
+		return fmt.Errorf("config: duration %q: %w", string(text), err)
+	}
+	*d = Duration(v)
+	return nil
+}
+
+// D returns the wrapped time.Duration.
+func (d Duration) D() time.Duration { return time.Duration(d) }
+
+// Worker resource lifecycle drivers. "unmanaged" resources are always
+// running and outside the worker's control (today's plain-engine behaviour);
+// "exec" resources run operator-configured argv commands to start and stop
+// the service locally.
+const (
+	ResourceDriverUnmanaged = "unmanaged"
+	ResourceDriverExec      = "exec"
+)
+
+// Defaults for a managed resource's lifecycle timeouts.
+const (
+	defaultResourceStartupTimeout  = Duration(120 * time.Second)
+	defaultResourceReadyTimeout    = Duration(90 * time.Second)
+	defaultResourceShutdownTimeout = Duration(30 * time.Second)
+	defaultResourceBackoffInitial  = Duration(10 * time.Second)
+	defaultResourceBackoffMax      = Duration(5 * time.Minute)
+)
+
+// WorkerResourceConfig describes one managed inference resource: a named
+// service with a lifecycle driver and the engines it exposes while ready.
+// Resources listed under [[resources]] let a worker advertise capabilities
+// that are not currently running and activate them on demand.
+type WorkerResourceConfig struct {
+	Name   string `toml:"name"`
+	Driver string `toml:"driver"` // unmanaged (default) or exec
+	// Exec driver operations: fixed argv arrays, run without a shell.
+	// Start is required for exec; Stop is optional (a resource without a
+	// stop command can never be deactivated); Status optionally probes
+	// whether the service is running independently of readiness.
+	Start  []string `toml:"start"`
+	Stop   []string `toml:"stop"`
+	Status []string `toml:"status"`
+	// Readiness probe: GET ready_url until 200, or run ready_cmd until it
+	// exits 0. When both are empty for an exec resource, ready_url derives
+	// from the first engine's URL (its /v1/models endpoint).
+	ReadyURL string   `toml:"ready_url"`
+	ReadyCmd []string `toml:"ready_cmd"`
+	// Lifecycle timeouts. StartupTimeout bounds activation; ReadyTimeout
+	// bounds how long a dispatched request waits for readiness;
+	// ShutdownTimeout bounds drain-then-stop.
+	StartupTimeout  Duration `toml:"startup_timeout"`
+	ReadyTimeout    Duration `toml:"ready_timeout"`
+	ShutdownTimeout Duration `toml:"shutdown_timeout"`
+	// Anti-thrash policy: a ready resource is only evicted after it has been
+	// idle for IdleEvictAfter (0 = never evict) and has been resident at
+	// least MinResidency. Failed activations back off exponentially from
+	// BackoffInitial, capped at BackoffMax.
+	IdleEvictAfter Duration `toml:"idle_evict_after"`
+	MinResidency   Duration `toml:"min_residency"`
+	BackoffInitial Duration `toml:"backoff_initial"`
+	BackoffMax     Duration `toml:"backoff_max"`
+	// Conflict policy: ConflictsWith names resources that must not be active
+	// at the same time as this one; Exclusive marks this resource as
+	// conflicting with every other resource on the worker.
+	ConflictsWith []string `toml:"conflicts_with"`
+	Exclusive     bool     `toml:"exclusive"`
+	// Declared hardware requirements. Advisory in the first implementation:
+	// advertised in heartbeats for scheduling, not enforced against the host.
+	VRAMMB uint64 `toml:"vram_mb"`
+	RAMMB  uint64 `toml:"ram_mb"`
+	GPUs   []int  `toml:"gpus"`
+	// Engines are the endpoints this resource exposes while ready. They are
+	// gated by the resource's lifecycle state: a cold resource's engines are
+	// not dialled and their models are not advertised as hot.
+	Engines []WorkerEngineConfig `toml:"engines"`
+}
+
 // WorkerConfig is the worker daemon's configuration.
 type WorkerConfig struct {
-	NodeID          string               `toml:"node_id"`
-	EnrollmentToken string               `toml:"enrollment_token"`
-	Router          WorkerRouterConfig   `toml:"router"`
-	Engine          WorkerEngineConfig   `toml:"engine"`
-	Engines         []WorkerEngineConfig `toml:"engines"`
+	NodeID          string                 `toml:"node_id"`
+	EnrollmentToken string                 `toml:"enrollment_token"`
+	Router          WorkerRouterConfig     `toml:"router"`
+	Engine          WorkerEngineConfig     `toml:"engine"`
+	Engines         []WorkerEngineConfig   `toml:"engines"`
+	Resources       []WorkerResourceConfig `toml:"resources"`
 }
 
 // EffectiveEngines resolves the configured engine set: the `engine`
@@ -191,6 +278,98 @@ func (c *WorkerConfig) EffectiveEngines() ([]WorkerEngineConfig, error) {
 			return nil, fmt.Errorf("config: duplicate engine name %q", e.Name)
 		}
 		seen[e.Name] = true
+	}
+	return out, nil
+}
+
+// EffectiveResources returns the configured managed resources with defaults
+// applied and cross-references validated: unique resource names, known
+// conflict targets, a usable driver setup, and engine names that stay unique
+// across the whole worker (top-level engines and resource engines share the
+// heartbeat's provider attribution, so a collision would be ambiguous).
+func (c *WorkerConfig) EffectiveResources() ([]WorkerResourceConfig, error) {
+	topLevel, err := c.EffectiveEngines()
+	if err != nil {
+		return nil, err
+	}
+	engineNames := make(map[string]bool, len(topLevel))
+	for _, e := range topLevel {
+		engineNames[e.Name] = true
+	}
+	byName := make(map[string]bool, len(c.Resources))
+	out := make([]WorkerResourceConfig, 0, len(c.Resources))
+	for i := range c.Resources {
+		r := c.Resources[i]
+		if r.Name == "" {
+			return nil, fmt.Errorf("config: [[resources]] entry %d needs a name", i+1)
+		}
+		if byName[r.Name] {
+			return nil, fmt.Errorf("config: duplicate resource name %q", r.Name)
+		}
+		if r.Driver == "" {
+			r.Driver = ResourceDriverUnmanaged
+		}
+		switch r.Driver {
+		case ResourceDriverUnmanaged:
+		case ResourceDriverExec:
+			if len(r.Start) == 0 {
+				return nil, fmt.Errorf("config: resource %q: exec driver needs a start command", r.Name)
+			}
+			for _, argv := range [][]string{r.Start, r.Stop, r.Status, r.ReadyCmd} {
+				for _, arg := range argv {
+					if arg == "" {
+						return nil, fmt.Errorf("config: resource %q: exec commands must not contain empty arguments", r.Name)
+					}
+				}
+			}
+		default:
+			return nil, fmt.Errorf("config: resource %q: unknown driver %q (want %q or %q)", r.Name, r.Driver, ResourceDriverUnmanaged, ResourceDriverExec)
+		}
+		if len(r.Engines) == 0 {
+			return nil, fmt.Errorf("config: resource %q needs at least one [[resources.engines]] entry", r.Name)
+		}
+		for j := range r.Engines {
+			if r.Engines[j].URL == "" {
+				return nil, fmt.Errorf("config: resource %q: every [[resources.engines]] entry needs a url", r.Name)
+			}
+			if r.Engines[j].Name == "" {
+				r.Engines[j].Name = fmt.Sprintf("%s-%d", r.Name, j+1)
+			}
+			if engineNames[r.Engines[j].Name] {
+				return nil, fmt.Errorf("config: resource %q: duplicate engine name %q (engine names must be unique across the whole worker)", r.Name, r.Engines[j].Name)
+			}
+			engineNames[r.Engines[j].Name] = true
+		}
+		// Derive the readiness probe from the first engine when the exec
+		// driver has no explicit one: its /v1/models endpoint is exactly what
+		// the catalog probe would watch once the service is up.
+		if r.Driver == ResourceDriverExec && r.ReadyURL == "" && len(r.ReadyCmd) == 0 {
+			r.ReadyURL = strings.TrimSuffix(r.Engines[0].URL, "/v1/chat/completions") + "/v1/models"
+		}
+		if r.StartupTimeout <= 0 {
+			r.StartupTimeout = defaultResourceStartupTimeout
+		}
+		if r.ReadyTimeout <= 0 {
+			r.ReadyTimeout = defaultResourceReadyTimeout
+		}
+		if r.ShutdownTimeout <= 0 {
+			r.ShutdownTimeout = defaultResourceShutdownTimeout
+		}
+		if r.BackoffInitial <= 0 {
+			r.BackoffInitial = defaultResourceBackoffInitial
+		}
+		if r.BackoffMax <= 0 {
+			r.BackoffMax = defaultResourceBackoffMax
+		}
+		byName[r.Name] = true
+		out = append(out, r)
+	}
+	for i := range out {
+		for _, c := range out[i].ConflictsWith {
+			if !byName[c] {
+				return nil, fmt.Errorf("config: resource %q: conflicts_with references unknown resource %q", out[i].Name, c)
+			}
+		}
 	}
 	return out, nil
 }
@@ -235,8 +414,12 @@ func (c *WorkerConfig) Validate() error {
 	if err != nil {
 		return err
 	}
-	if len(engines) == 0 {
-		return errors.New("config: worker engine.url or [[engines]] is required")
+	resources, err := c.EffectiveResources()
+	if err != nil {
+		return err
+	}
+	if len(engines) == 0 && len(resources) == 0 {
+		return errors.New("config: worker engine.url, [[engines]] or [[resources]] is required")
 	}
 	if c.Router.HTTPProxy != "" {
 		if _, err := url.Parse(c.Router.HTTPProxy); err != nil {

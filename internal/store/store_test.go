@@ -98,8 +98,8 @@ func TestMigrationsIdempotent(t *testing.T) {
 		`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count after first open: %v", err)
 	}
-	if count != 5 {
-		t.Fatalf("migration count after first open: got %d, want 5", count)
+	if count != 6 {
+		t.Fatalf("migration count after first open: got %d, want 6", count)
 	}
 	if err := first.Close(); err != nil {
 		t.Fatalf("first Close: %v", err)
@@ -114,8 +114,8 @@ func TestMigrationsIdempotent(t *testing.T) {
 		`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count after second open: %v", err)
 	}
-	if count != 5 {
-		t.Errorf("migration count after second open: got %d, want 5 (re-applied)", count)
+	if count != 6 {
+		t.Errorf("migration count after second open: got %d, want 6 (re-applied)", count)
 	}
 }
 
@@ -128,7 +128,7 @@ func TestMigrationsExpectedColumns(t *testing.T) {
 		{"api_keys", []string{"id", "name", "token_hash", "prefix", "role", "status", "expires_at", "created_at", "updated_at"}},
 		{"node_enrollment_tokens", []string{"id", "node_name", "status", "expires_at", "created_at"}},
 		{"nodes", []string{"id", "token_id", "status", "remote_addr", "active_model", "last_heartbeat", "created_at", "updated_at"}},
-		{"node_model_catalogs", []string{"id", "node_id", "model_name", "provider", "file_size_bytes", "last_scanned_at"}},
+		{"node_model_catalogs", []string{"id", "node_id", "model_name", "provider", "file_size_bytes", "last_scanned_at", "resource", "state"}},
 		{"request_audit_logs", []string{"id", "api_key_id", "node_id", "model_requested", "model_served", "prompt_tokens", "completion_tokens", "ttft_ms", "total_duration_ms", "was_streamed", "was_model_swapped", "status_code", "created_at"}},
 		{"admin_audit_logs", []string{"id", "event", "api_key_id", "detail", "remote_ip", "status_code", "created_at"}},
 	}

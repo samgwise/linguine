@@ -4,11 +4,23 @@ package fleet
 
 import "time"
 
-// CatalogEntry is one model a node claims to serve, attributed to the
-// provider (the worker's configured engine name) advertising it.
+// CatalogEntry is one model a node claims to serve right now, attributed to
+// the provider (the worker's configured engine name) advertising it.
 type CatalogEntry struct {
 	Name     string
 	Provider string
+}
+
+// ResourceView is one managed resource a node advertises: a service with a
+// lifecycle that may or may not be running. State uses the worker's
+// lifecycle vocabulary; Models lists the capabilities the resource claims
+// regardless of state, so the dashboard can show demand-activatable models.
+type ResourceView struct {
+	Name     string
+	State    string
+	Provider string
+	Models   []string
+	Detail   string
 }
 
 // NodeView is a public, read-only view of a connected worker for the admin
@@ -27,6 +39,7 @@ type NodeView struct {
 	ClaimReason    string
 	ActiveModel    string
 	Catalog        []CatalogEntry
+	Resources      []ResourceView
 	VRAMTotalMB    uint64
 	VRAMFreeMB     uint64
 	ActiveRequests int

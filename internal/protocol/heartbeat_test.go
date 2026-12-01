@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -110,6 +111,49 @@ func TestHeartbeatConnectionStateRoundTrip(t *testing.T) {
 	data, _ = json.Marshal(hb)
 	if strings.Contains(string(data), "connection_state") {
 		t.Errorf("empty connection_state should be omitted: %s", data)
+	}
+}
+
+func TestHeartbeatResourcesRoundTrip(t *testing.T) {
+	hb := Heartbeat{
+		NodeID:          "node-x",
+		EnrollmentToken: "tok",
+		Resources: []ResourceEntry{
+			{Name: "whisper", State: "ready", Provider: "whisper", Models: []string{"whisper-large-v3-turbo"}},
+			{Name: "big-moe", State: "failed", Detail: "start timed out after 120s"},
+		},
+	}
+	data, err := json.Marshal(hb)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var got Heartbeat
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(got.Resources) != 2 {
+		t.Fatalf("resources: got %d entries want 2", len(got.Resources))
+	}
+	ready := got.Resources[0]
+	if ready.Name != "whisper" || ready.State != "ready" || ready.Provider != "whisper" || !slices.Equal(ready.Models, []string{"whisper-large-v3-turbo"}) {
+		t.Errorf("ready resource: got %+v", ready)
+	}
+	failed := got.Resources[1]
+	if failed.State != "failed" || failed.Detail != "start timed out after 120s" || failed.Provider != "" {
+		t.Errorf("failed resource: got %+v", failed)
+	}
+}
+
+func TestHeartbeatResourcesOmitWhenEmpty(t *testing.T) {
+	// A worker with no managed resources must not put a resources field on
+	// the wire at all: old routers see an identical payload to before.
+	hb := Heartbeat{NodeID: "node-x", EnrollmentToken: "tok"}
+	data, err := json.Marshal(hb)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if strings.Contains(string(data), "resources") {
+		t.Errorf("empty resources should be omitted: %s", data)
 	}
 }
 

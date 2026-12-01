@@ -65,6 +65,8 @@ Table node_model_catalogs {
   node_id          text [not null, ref: > nodes.id, note: 'Cascade delete when node is removed']
   model_name       text [not null, note: 'Model id advertised by the engine /v1/models endpoint']
   provider         text [not null, default: `''`, note: "Configured engine name on the worker claiming the model (provider attribution)"]
+  resource         text [note: 'Managed resource claiming the model, when one exists; NULL for plain engine rows']
+  state            text [note: "Claiming resource's lifecycle state at last heartbeat (cold, starting, ready, draining, stopping, blocked, failed); NULL for plain engine rows"]
   file_size_bytes  integer [note: 'Size on disk for load-time estimation; nullable in Phase 1a']
   last_scanned_at  datetime [not null, default: `CURRENT_TIMESTAMP`]
 
@@ -72,7 +74,7 @@ Table node_model_catalogs {
     (node_id, provider, model_name) [unique]
   }
 
-  Note: 'Catalog of models each worker can serve, attributed to the provider engine that claims them (a worker may run several, e.g. Ollama and whisper.cpp). Kept in sync by the router on heartbeat.'
+  Note: 'Catalog of models each worker can serve, attributed to the provider engine that claims them (a worker may run several, e.g. Ollama and whisper.cpp) and tagged with the claiming managed resource where one exists — a resource that is not ready contributes demand-activatable capabilities. Kept in sync by the router on heartbeat. Resource lifecycle state itself stays in-memory on the router (volatile telemetry).'
 }
 
 // ----------------------------------------------------------------------------
