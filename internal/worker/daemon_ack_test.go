@@ -51,8 +51,7 @@ func newAckTestDaemon(t *testing.T, nodeID string, interval time.Duration) (*mes
 		t.Fatalf("listen: %v", err)
 	}
 	// A non-listening engine keeps the job path inert; ack tests never dispatch.
-	eng := engine.NewProxyEngine("http://127.0.0.1:1/v1/chat/completions")
-	d, err := NewDaemon(addr, nodeID, "dummy-token", eng, WithHeartbeatInterval(interval))
+	d, err := NewDaemon(addr, nodeID, "dummy-token", newTestRegistry(engine.NewProxyEngine("http://127.0.0.1:1/v1/chat/completions")), WithHeartbeatInterval(interval))
 	if err != nil {
 		t.Fatalf("new daemon: %v", err)
 	}
@@ -117,8 +116,7 @@ func TestDaemonAckTrafficDoesNotDisturbJobs(t *testing.T) {
 	if err := router.Listen(addr, nil); err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	eng := engine.NewProxyEngine(srv.URL)
-	d, err := NewDaemon(addr, "node-jobs", "dummy-token", eng, WithHeartbeatInterval(time.Second))
+	d, err := NewDaemon(addr, "node-jobs", "dummy-token", newTestRegistry(engine.NewProxyEngine(srv.URL)), WithHeartbeatInterval(time.Second))
 	if err != nil {
 		t.Fatalf("new daemon: %v", err)
 	}

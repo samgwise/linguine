@@ -275,7 +275,7 @@ func (s *Server) handleChatCompletions(c fiber.Ctx) error {
 	ac := auditContext{
 		apiKeyID:    ak.ID,
 		nodeID:      node.id,
-		modelReq:    modelRequested(body),
+		modelReq:    protocol.ParseModel(body),
 		modelServed: node.activeModel,
 		start:       time.Now(),
 		streamed:    isStream(body),
@@ -360,16 +360,6 @@ func isStream(body []byte) bool {
 		return false
 	}
 	return v.Stream
-}
-
-func modelRequested(body []byte) string {
-	var v struct {
-		Model string `json:"model"`
-	}
-	if err := json.Unmarshal(body, &v); err != nil {
-		return ""
-	}
-	return v.Model
 }
 
 // auditContext carries the data needed to record a request_audit_logs row,

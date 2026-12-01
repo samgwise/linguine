@@ -21,6 +21,11 @@ func uniqueWorkerAddr(t *testing.T) string {
 	return fmt.Sprintf("inproc://linguine-worker-%d-%d", n, time.Now().UnixNano())
 }
 
+// newTestRegistry wraps a single engine in a registry, the common case.
+func newTestRegistry(eng engine.Engine) *EngineRegistry {
+	return NewEngineRegistry(RegisteredEngine{Name: "default", Engine: eng})
+}
+
 // waitForHeartbeat receives messages from the router until a worker heartbeat
 // arrives, returning that worker's NNG pipe id.
 func waitForHeartbeat(t *testing.T, r *mesh.Router) mesh.PipeID {
@@ -61,8 +66,7 @@ func TestDaemonProxiesAndStreams(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 
-	eng := engine.NewProxyEngine(srv.URL)
-	d, err := NewDaemon(addr, "node-test", "dummy-token", eng, WithHeartbeatInterval(time.Second))
+	d, err := NewDaemon(addr, "node-test", "dummy-token", newTestRegistry(engine.NewProxyEngine(srv.URL)), WithHeartbeatInterval(time.Second))
 	if err != nil {
 		t.Fatalf("new daemon: %v", err)
 	}
@@ -129,8 +133,7 @@ func TestDaemonProxyErrorSendsErrorFrame(t *testing.T) {
 		t.Fatalf("listen: %v", err)
 	}
 
-	eng := engine.NewProxyEngine("http://127.0.0.1:1/v1/chat/completions")
-	d, err := NewDaemon(addr, "node-err", "dummy-token", eng, WithHeartbeatInterval(time.Second))
+	d, err := NewDaemon(addr, "node-err", "dummy-token", newTestRegistry(engine.NewProxyEngine("http://127.0.0.1:1/v1/chat/completions")), WithHeartbeatInterval(time.Second))
 	if err != nil {
 		t.Fatalf("new daemon: %v", err)
 	}

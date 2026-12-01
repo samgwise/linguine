@@ -216,11 +216,30 @@ url = "http://127.0.0.1:8080/v1/chat/completions"  # local LLM endpoint
 
 ```sh
 linguine-worker --config worker.toml
-# worker node-gpu-sydney connected, proxying to http://127.0.0.1:8080
+# worker node-gpu-sydney connected, proxying to default=http://127.0.0.1:8080
 ```
 
 The worker probes the local engine's `/v1/models` and advertises the catalog
 in its heartbeats, so the router knows what each node can serve.
+
+To expose several providers from the one worker, list them under
+`[[engines]]` (the single `[engine]` shorthand and the list can be combined;
+the shorthand engine comes first and acts as the default):
+
+```toml
+[[engines]]
+name = "ollama"
+url = "http://127.0.0.1:11434/v1/chat/completions"
+
+[[engines]]
+name = "whisper"
+url = "http://127.0.0.1:8081/v1/chat/completions"
+serves = ["whisper-large-v3-turbo"]   # pin model names for backends with unhelpful /v1/models
+```
+
+Each engine gets its own catalog probe, and the worker routes each dispatched
+request to the engine whose `serves` list (or probed catalog) claims the
+requested model; the first-listed engine is the fallback.
 
 ### 6. Call it
 

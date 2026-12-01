@@ -44,12 +44,25 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	eng := engine.NewProxyEngine(cfg.Engine.URL)
-	// The catalog probe needs the engine base URL (it appends /v1/models);
-	// strip the /v1/chat/completions suffix from the configured engine URL.
-	baseURL := strings.TrimSuffix(cfg.Engine.URL, "/v1/chat/completions")
-	probe := catalog.NewProbe(baseURL)
-	go probe.Run(ctx)
+	engines, err := cfg.EffectiveEngines()
+	if err != nil {
+		log.Fatalf("resolve engines: %v", err)
+	}
+	// One proxy engine and catalog probe per configured provider. The probe
+	// needs the engine base URL (it appends /v1/models); strip the
+	// /v1/chat/completions suffix from each configured engine URL.
+	var registered []worker.RegisteredEngine
+	for _, e := range engines {
+		baseURL := strings.TrimSuffix(e.URL, "/v1/chat/completions")
+		probe := catalog.NewProbe(baseURL)
+		go probe.Run(ctx)
+		registered = append(registered, worker.RegisteredEngine{
+			Name:   e.Name,
+			Engine: engine.NewProxyEngine(e.URL),
+			Probe:  probe,
+			Serves: e.Serves,
+		})
+	}
 
 	var meshTLS *tls.Config
 	if strings.HasPrefix(cfg.Router.NNGAddr, "wss://") {
@@ -58,8 +71,7 @@ func main() {
 			log.Fatalf("build mesh tls config: %v", err)
 		}
 	}
-	d, err := worker.NewDaemon(cfg.Router.NNGAddr, cfg.NodeID, cfg.EnrollmentToken, eng,
-		worker.WithProbe(probe),
+	d, err := worker.NewDaemon(cfg.Router.NNGAddr, cfg.NodeID, cfg.EnrollmentToken, worker.NewEngineRegistry(registered...),
 		worker.WithTLSConfig(meshTLS),
 		worker.WithProxyURL(cfg.Router.HTTPProxy))
 	if err != nil {
@@ -75,7 +87,11 @@ func main() {
 	// Registration (not merely a dial) is what "connected" means; the
 	// daemon logs "registered with router" once the first heartbeat ack
 	// lands, so nothing is claimed here beyond intent.
-	log.Printf("[linguine] worker %s (version %s) starting, dialling router %s, proxying to %s", cfg.NodeID, version, cfg.Router.NNGAddr, cfg.Engine.URL)
+	targets := make([]string, 0, len(engines))
+	for _, e := range engines {
+		targets = append(targets, e.Name+"="+e.URL)
+	}
+	log.Printf("[linguine] worker %s (version %s) starting, dialling router %s, proxying to %s", cfg.NodeID, version, cfg.Router.NNGAddr, strings.Join(targets, ", "))
 
 	<-ctx.Done()
 	log.Printf("[linguine] worker shutting down...")

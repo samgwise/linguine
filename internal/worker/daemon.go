@@ -14,8 +14,6 @@ import (
 
 	"go.nanomsg.org/mangos/v3"
 
-	"github.com/samgw/linguine/internal/catalog"
-	"github.com/samgw/linguine/internal/engine"
 	"github.com/samgw/linguine/internal/mesh"
 	"github.com/samgw/linguine/internal/protocol"
 )
@@ -42,8 +40,7 @@ func degradedAfter(d *Daemon) time.Duration { return 3 * d.heartbeatInterval }
 // itself registered once a heartbeat has been acknowledged.
 type Daemon struct {
 	mesh              *mesh.Worker
-	engine            engine.Engine
-	probe             *catalog.Probe
+	engines           *EngineRegistry
 	routerAddr        string
 	nodeID            string
 	enrollmentToken   string
@@ -94,12 +91,6 @@ func WithActiveModel(m string) Option {
 	return func(dn *Daemon) { dn.activeModel = m }
 }
 
-// WithProbe attaches a catalog probe so heartbeats advertise the engine's
-// current /v1/models catalog. nil leaves the catalog empty.
-func WithProbe(p *catalog.Probe) Option {
-	return func(dn *Daemon) { dn.probe = p }
-}
-
 // WithTLSConfig sets the client TLS config used when dialling a wss:// router
 // (CA file, fingerprint pin, or system roots). nil leaves the dial plaintext.
 func WithTLSConfig(cfg *tls.Config) Option {
@@ -114,14 +105,14 @@ func WithProxyURL(u string) Option {
 }
 
 // NewDaemon creates a worker daemon. The NNG socket is created here.
-func NewDaemon(routerAddr, nodeID, enrollmentToken string, eng engine.Engine, opts ...Option) (*Daemon, error) {
+func NewDaemon(routerAddr, nodeID, enrollmentToken string, engines *EngineRegistry, opts ...Option) (*Daemon, error) {
 	sock, err := mesh.NewWorker()
 	if err != nil {
 		return nil, fmt.Errorf("worker: create mesh socket: %w", err)
 	}
 	d := &Daemon{
 		mesh:              sock,
-		engine:            eng,
+		engines:           engines,
 		routerAddr:        routerAddr,
 		nodeID:            nodeID,
 		enrollmentToken:   enrollmentToken,
@@ -230,12 +221,10 @@ func (d *Daemon) sendHeartbeat() {
 		// consistently, so 1a leaves them zero. Phase 1b/2 populates them
 		// from a managed engine's telemetry.
 	}
-	if d.probe != nil {
-		if catalog, _ := d.probe.Current(); catalog != nil {
-			hb.Catalog = catalog
-			if hb.ActiveModel == "" && len(catalog) > 0 {
-				hb.ActiveModel = catalog[0]
-			}
+	if cat := d.engines.Catalog(); len(cat) > 0 {
+		hb.Catalog = cat
+		if hb.ActiveModel == "" {
+			hb.ActiveModel = cat[0]
 		}
 	}
 	payload, err := json.Marshal(hb)
@@ -300,7 +289,12 @@ func (d *Daemon) handleAck(payload []byte) {
 func (d *Daemon) handleJob(ctx context.Context, backtrace []byte, env *protocol.Envelope) {
 	d.activeRequests.Add(1)
 	defer d.activeRequests.Add(-1)
-	body, err := d.engine.Proxy(ctx, env.Payload)
+	eng := d.engines.Select(protocol.ParseModel(env.Payload))
+	if eng == nil {
+		d.sendFrame(backtrace, env.ReqID, &protocol.Frame{Type: protocol.FrameTypeError, Payload: []byte("no engine configured")})
+		return
+	}
+	body, err := eng.Engine.Proxy(ctx, env.Payload)
 	if err != nil {
 		d.sendFrame(backtrace, env.ReqID, &protocol.Frame{Type: protocol.FrameTypeError, Payload: []byte(err.Error())})
 		return

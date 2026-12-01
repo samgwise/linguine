@@ -85,6 +85,11 @@ func setup(t *testing.T, staleAfter time.Duration) *testHarness {
 	}
 }
 
+// newTestEngineRegistry wraps a single engine for the common one-engine daemon.
+func newTestEngineRegistry(engineURL string) *worker.EngineRegistry {
+	return worker.NewEngineRegistry(worker.RegisteredEngine{Name: "default", Engine: engine.NewProxyEngine(engineURL)})
+}
+
 // startDaemon enrolls a worker, points it at the stub engine URL, and runs it
 // in the background for the test's lifetime.
 func (h *testHarness) startDaemon(t *testing.T, engineURL string) *worker.Daemon {
@@ -93,8 +98,7 @@ func (h *testHarness) startDaemon(t *testing.T, engineURL string) *worker.Daemon
 	if err != nil {
 		t.Fatalf("create enrollment: %v", err)
 	}
-	eng := engine.NewProxyEngine(engineURL)
-	d, err := worker.NewDaemon(h.nngAddr, "node-test", token, eng,
+	d, err := worker.NewDaemon(h.nngAddr, "node-test", token, newTestEngineRegistry(engineURL),
 		worker.WithHeartbeatInterval(200*time.Millisecond))
 	if err != nil {
 		t.Fatalf("new daemon: %v", err)

@@ -201,3 +201,71 @@ engine.url = "http://file:8080/v1/chat/completions"
 		t.Errorf("env engine.url should win: got %q", cfg.Engine.URL)
 	}
 }
+
+func TestWorkerEffectiveEnginesSugarOnly(t *testing.T) {
+	cfg := &WorkerConfig{Engine: WorkerEngineConfig{URL: "http://a:8080/v1/chat/completions"}}
+	got, err := cfg.EffectiveEngines()
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if len(got) != 1 || got[0].Name != "default" || got[0].URL != "http://a:8080/v1/chat/completions" {
+		t.Errorf("sugar engine: got %+v", got)
+	}
+}
+
+func TestWorkerEffectiveEnginesListOnly(t *testing.T) {
+	cfg := &WorkerConfig{Engines: []WorkerEngineConfig{
+		{URL: "http://a:8080/v1/chat/completions"},
+		{Name: "whisper", URL: "http://b:8080/v1/chat/completions"},
+	}}
+	got, err := cfg.EffectiveEngines()
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if len(got) != 2 || got[0].Name != "engine-1" || got[1].Name != "whisper" {
+		t.Errorf("engine list: got %+v", got)
+	}
+}
+
+func TestWorkerEffectiveEnginesMergesSugarAndList(t *testing.T) {
+	// The sugar engine is the default; [[engines]] entries are additive.
+	cfg := &WorkerConfig{
+		Engine:  WorkerEngineConfig{URL: "http://default:8080/v1/chat/completions"},
+		Engines: []WorkerEngineConfig{{Name: "whisper", URL: "http://whisper:8080/v1/chat/completions"}},
+	}
+	got, err := cfg.EffectiveEngines()
+	if err != nil {
+		t.Fatalf("resolve: %v", err)
+	}
+	if len(got) != 2 || got[0].Name != "default" || got[1].Name != "whisper" {
+		t.Errorf("merged engines: got %+v", got)
+	}
+}
+
+func TestWorkerEffectiveEnginesRejectsDuplicateNames(t *testing.T) {
+	cfg := &WorkerConfig{
+		Engine:  WorkerEngineConfig{Name: "x", URL: "http://a"},
+		Engines: []WorkerEngineConfig{{Name: "x", URL: "http://b"}},
+	}
+	if _, err := cfg.EffectiveEngines(); err == nil {
+		t.Error("expected duplicate engine name to be rejected")
+	}
+}
+
+func TestWorkerEffectiveEnginesRequiresURLs(t *testing.T) {
+	cfg := &WorkerConfig{Engines: []WorkerEngineConfig{{Name: "no-url"}}}
+	if _, err := cfg.EffectiveEngines(); err == nil {
+		t.Error("expected an [[engines]] entry without a url to be rejected")
+	}
+}
+
+func TestWorkerValidateRequiresAnEngine(t *testing.T) {
+	cfg := &WorkerConfig{
+		NodeID:          "node-1",
+		EnrollmentToken: "tok",
+		Router:          WorkerRouterConfig{NNGAddr: "wss://r:9000/mesh"},
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Error("expected validation error with no engine configured")
+	}
+}

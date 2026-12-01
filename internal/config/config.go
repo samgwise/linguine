@@ -145,17 +145,54 @@ type WorkerRouterConfig struct {
 	HTTPProxy      string `toml:"http_proxy"`      // CONNECT proxy URL; empty -> env vars
 }
 
-// WorkerEngineConfig is the local OpenAI-compatible endpoint the worker proxies to.
+// WorkerEngineConfig describes one local OpenAI-compatible endpoint the
+// worker proxies to. Several can be listed under [[engines]]; the single
+// `engine` table remains the intuitive shorthand for the one-engine setup.
 type WorkerEngineConfig struct {
-	URL string `toml:"url"`
+	Name   string   `toml:"name"`
+	URL    string   `toml:"url"`
+	Serves []string `toml:"serves"` // exact model names; empty = serve whatever the probe reports
 }
 
 // WorkerConfig is the worker daemon's configuration.
 type WorkerConfig struct {
-	NodeID          string             `toml:"node_id"`
-	EnrollmentToken string             `toml:"enrollment_token"`
-	Router          WorkerRouterConfig `toml:"router"`
-	Engine          WorkerEngineConfig `toml:"engine"`
+	NodeID          string               `toml:"node_id"`
+	EnrollmentToken string               `toml:"enrollment_token"`
+	Router          WorkerRouterConfig   `toml:"router"`
+	Engine          WorkerEngineConfig   `toml:"engine"`
+	Engines         []WorkerEngineConfig `toml:"engines"`
+}
+
+// EffectiveEngines resolves the configured engine set: the `engine`
+// shorthand (when set) comes first as the default engine, followed by any
+// [[engines]] entries. Unnamed engines get deterministic default names,
+// which must end up unique so heartbeat attribution stays unambiguous.
+func (c *WorkerConfig) EffectiveEngines() ([]WorkerEngineConfig, error) {
+	var out []WorkerEngineConfig
+	if c.Engine.URL != "" {
+		e := c.Engine
+		if e.Name == "" {
+			e.Name = "default"
+		}
+		out = append(out, e)
+	}
+	out = append(out, c.Engines...)
+	for i := range out {
+		if out[i].Name == "" {
+			out[i].Name = fmt.Sprintf("engine-%d", i+1)
+		}
+	}
+	seen := make(map[string]bool, len(out))
+	for _, e := range out {
+		if e.URL == "" {
+			return nil, errors.New("config: every [[engines]] entry needs a url")
+		}
+		if seen[e.Name] {
+			return nil, fmt.Errorf("config: duplicate engine name %q", e.Name)
+		}
+		seen[e.Name] = true
+	}
+	return out, nil
 }
 
 func defaultWorkerConfig() *WorkerConfig {
@@ -194,8 +231,12 @@ func (c *WorkerConfig) Validate() error {
 	if c.Router.NNGAddr == "" {
 		return errors.New("config: worker router.nng_addr is required")
 	}
-	if c.Engine.URL == "" {
-		return errors.New("config: worker engine.url is required")
+	engines, err := c.EffectiveEngines()
+	if err != nil {
+		return err
+	}
+	if len(engines) == 0 {
+		return errors.New("config: worker engine.url or [[engines]] is required")
 	}
 	if c.Router.HTTPProxy != "" {
 		if _, err := url.Parse(c.Router.HTTPProxy); err != nil {

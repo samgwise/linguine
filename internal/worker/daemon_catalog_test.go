@@ -41,10 +41,9 @@ func TestDaemonAdvertisesCatalog(t *testing.T) {
 	}
 	go probe.Run(ctx)
 
-	eng := engine.NewProxyEngine(srv.URL)
-	d, err := NewDaemon(addr, "node-cat", "tok", eng,
-		WithHeartbeatInterval(100*time.Millisecond),
-		WithProbe(probe))
+	d, err := NewDaemon(addr, "node-cat", "tok",
+		NewEngineRegistry(RegisteredEngine{Name: "default", Engine: engine.NewProxyEngine(srv.URL), Probe: probe}),
+		WithHeartbeatInterval(100*time.Millisecond))
 	if err != nil {
 		t.Fatalf("new daemon: %v", err)
 	}

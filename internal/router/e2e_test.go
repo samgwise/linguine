@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/samgw/linguine/internal/engine"
 	"github.com/samgw/linguine/internal/testutil"
 	"github.com/samgw/linguine/internal/worker"
 )
@@ -43,8 +42,7 @@ func (h *testHarness) startMarkerDaemon(t *testing.T, nodeID, engineURL string) 
 	if err != nil {
 		t.Fatalf("create enrollment: %v", err)
 	}
-	eng := engine.NewProxyEngine(engineURL)
-	d, err := worker.NewDaemon(h.nngAddr, nodeID, token, eng,
+	d, err := worker.NewDaemon(h.nngAddr, nodeID, token, newTestEngineRegistry(engineURL),
 		worker.WithHeartbeatInterval(100*time.Millisecond))
 	if err != nil {
 		t.Fatalf("new daemon: %v", err)
