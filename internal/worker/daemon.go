@@ -289,12 +289,18 @@ func (d *Daemon) handleAck(payload []byte) {
 func (d *Daemon) handleJob(ctx context.Context, backtrace []byte, env *protocol.Envelope) {
 	d.activeRequests.Add(1)
 	defer d.activeRequests.Add(-1)
-	eng := d.engines.Select(protocol.ParseModel(env.Payload))
+	// An empty path means the default chat-completions ingress (e.g. a
+	// dispatch from a router predating path-aware envelopes).
+	path := env.Path
+	if path == "" {
+		path = protocol.IngressChatCompletions
+	}
+	eng := d.engines.Select(protocol.RequestModel(path, env.ContentType, env.Payload))
 	if eng == nil {
 		d.sendFrame(backtrace, env.ReqID, &protocol.Frame{Type: protocol.FrameTypeError, Payload: []byte("no engine configured")})
 		return
 	}
-	body, err := eng.Engine.Proxy(ctx, env.Payload)
+	body, err := eng.Engine.Proxy(ctx, path, env.Payload)
 	if err != nil {
 		d.sendFrame(backtrace, env.ReqID, &protocol.Frame{Type: protocol.FrameTypeError, Payload: []byte(err.Error())})
 		return

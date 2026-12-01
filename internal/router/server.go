@@ -97,7 +97,8 @@ func (s *Server) DB() *sql.DB { return s.db }
 func (s *Server) AuditRepo() *audit.Repo { return s.audit }
 
 func (s *Server) registerRoutes() {
-	s.app.Post("/v1/chat/completions", s.handleChatCompletions)
+	s.app.Post(protocol.IngressChatCompletions, s.handleIngress(protocol.IngressChatCompletions))
+	s.app.Post(protocol.IngressAudioTranscriptions, s.handleIngress(protocol.IngressAudioTranscriptions))
 }
 
 // Start runs the NNG receive loop and HTTP server on a new listener, returning
@@ -254,43 +255,51 @@ func (s *Server) sendAck(pipe mesh.PipeID, ack *protocol.HeartbeatAck) {
 	}
 }
 
-func (s *Server) handleChatCompletions(c fiber.Ctx) error {
-	ak, err := s.authenticate(c)
-	if err != nil {
-		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": fiber.Map{"message": err.Error()}})
-	}
-	body := c.Body()
-	model := protocol.ParseModel(body)
-	node, ok := s.nodes.selectNodeForModel(model)
-	if !ok {
-		// A targeted request that no node claims gets a specific message so
-		// clients can tell a missing model apart from an empty fleet.
-		message := "no worker available"
-		if model != "" {
-			message = fmt.Sprintf("no worker serving model %q", model)
+// handleIngress builds the shared handler for the OpenAI-compatible ingress
+// paths: authenticate, select a node that serves the requested model, and
+// proxy the request (JSON chat bodies or multipart audio forms) over the
+// mesh with the ingress path attached so the worker proxies upstream
+// correctly.
+func (s *Server) handleIngress(path string) func(fiber.Ctx) error {
+	return func(c fiber.Ctx) error {
+		ak, err := s.authenticate(c)
+		if err != nil {
+			return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": fiber.Map{"message": err.Error()}})
 		}
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": fiber.Map{"message": message}})
+		body := c.Body()
+		contentType := c.Get(fiber.HeaderContentType)
+		model := protocol.RequestModel(path, contentType, body)
+		node, ok := s.nodes.selectNodeForModel(model)
+		if !ok {
+			// A targeted request that no node claims gets a specific message so
+			// clients can tell a missing model apart from an empty fleet.
+			message := "no worker available"
+			if model != "" {
+				message = fmt.Sprintf("no worker serving model %q", model)
+			}
+			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": fiber.Map{"message": message}})
+		}
+		reqID := uuid.NewString()
+		ch := make(chan *protocol.Frame, sessionBufferSize)
+		s.sessions.Store(reqID, ch)
+		env := &protocol.Envelope{ReqID: reqID, Path: path, ContentType: contentType, Payload: body}
+		if err := s.nng.SendTo(node.pipe, env.Encode()); err != nil {
+			s.sessions.Delete(reqID)
+			return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": fiber.Map{"message": "dispatch failed"}})
+		}
+		ac := auditContext{
+			apiKeyID:    ak.ID,
+			nodeID:      node.id,
+			modelReq:    model,
+			modelServed: node.activeModel,
+			start:       time.Now(),
+			streamed:    isStream(body),
+		}
+		if ac.streamed {
+			return s.streamResponse(c, reqID, ch, ac)
+		}
+		return s.bufferedResponse(c, reqID, ch, ac)
 	}
-	reqID := uuid.NewString()
-	ch := make(chan *protocol.Frame, sessionBufferSize)
-	s.sessions.Store(reqID, ch)
-	env := &protocol.Envelope{ReqID: reqID, Payload: body}
-	if err := s.nng.SendTo(node.pipe, env.Encode()); err != nil {
-		s.sessions.Delete(reqID)
-		return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": fiber.Map{"message": "dispatch failed"}})
-	}
-	ac := auditContext{
-		apiKeyID:    ak.ID,
-		nodeID:      node.id,
-		modelReq:    protocol.ParseModel(body),
-		modelServed: node.activeModel,
-		start:       time.Now(),
-		streamed:    isStream(body),
-	}
-	if ac.streamed {
-		return s.streamResponse(c, reqID, ch, ac)
-	}
-	return s.bufferedResponse(c, reqID, ch, ac)
 }
 
 func (s *Server) authenticate(c fiber.Ctx) (*auth.APIKey, error) {

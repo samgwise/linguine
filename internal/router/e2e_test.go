@@ -1,8 +1,10 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -72,6 +74,12 @@ func catalogStreamStub(t *testing.T, marker string, models []string) *httptest.S
 		if r.URL.Path == "/v1/models" {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(catalogJSON))
+			return
+		}
+		if r.URL.Path == "/v1/audio/transcriptions" {
+			// Transcriptions answer as buffered JSON, not SSE.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"text":"`+marker+`"}`)
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -184,6 +192,64 @@ func TestE2EModelRouting(t *testing.T) {
 	}
 	if unknown.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(unknownBody), "no worker serving model") {
 		t.Errorf("unknown model: got %d %q, want 503 with a no-worker-serving message", unknown.StatusCode, unknownBody)
+	}
+}
+
+// TestE2ETranscriptionRouting proves the audio ingress reaches the node
+// claiming the transcribed model, with a buffered JSON reply.
+func TestE2ETranscriptionRouting(t *testing.T) {
+	h := setup(t, 0)
+	h.startCatalogDaemon(t, "node-llama", []string{"llama-3.1-8b"})
+	h.startCatalogDaemon(t, "node-whisper", []string{"whisper-large-v3"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ln, err := h.server.Start(ctx)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer h.server.Shutdown()
+	base := "http://" + ln.Addr().String()
+
+	// Wait until the fleet is registered via a chat request for the whisper
+	// model, so the direct transcription request below isn't racy.
+	waitResp := waitForWorker(t, h, base+"/v1/chat/completions", `{"model":"whisper-large-v3","stream":true}`)
+	waitResp.Body.Close()
+
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	if err := w.WriteField("model", "whisper-large-v3"); err != nil {
+		t.Fatalf("write field: %v", err)
+	}
+	fw, err := w.CreateFormFile("file", "audio.wav")
+	if err != nil {
+		t.Fatalf("create form file: %v", err)
+	}
+	if _, err := fw.Write(bytes.Repeat([]byte("audio"), 64)); err != nil {
+		t.Fatalf("write file: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("close writer: %v", err)
+	}
+
+	req, err := http.NewRequest("POST", base+"/v1/audio/transcriptions", &buf)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+h.key)
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("transcription request: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "node-whisper") {
+		t.Errorf("transcription: got %d %q, want 200 served by node-whisper", resp.StatusCode, body)
 	}
 }
 

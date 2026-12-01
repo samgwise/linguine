@@ -8,19 +8,23 @@ import (
 
 func TestEnvelopeRoundTrip(t *testing.T) {
 	cases := []struct {
-		name    string
-		reqID   string
-		payload []byte
+		name        string
+		reqID       string
+		path        string
+		contentType string
+		payload     []byte
 	}{
-		{"simple", "req-123", []byte("hello world")},
-		{"empty payload", "abc", nil},
-		{"empty reqID", "", []byte("data")},
-		{"long reqID", string(bytes.Repeat([]byte("r"), 200)), []byte("payload")},
-		{"max reqID", string(bytes.Repeat([]byte("z"), MaxReqIDLen)), []byte("end")},
+		{"simple", "req-123", "", "", []byte("hello world")},
+		{"empty payload", "abc", "", "", nil},
+		{"empty reqID", "", "", "", []byte("data")},
+		{"long reqID", string(bytes.Repeat([]byte("r"), 200)), "", "", []byte("payload")},
+		{"max reqID", string(bytes.Repeat([]byte("z"), MaxReqIDLen)), "", "", []byte("end")},
+		{"dispatch with path and content type", "job-1", IngressAudioTranscriptions, "multipart/form-data; boundary=xyz", []byte("form-body")},
+		{"dispatch with empty path", "job-2", "", "application/json", []byte(`{"a":1}`)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			env := &Envelope{ReqID: tc.reqID, Payload: tc.payload}
+			env := &Envelope{ReqID: tc.reqID, Path: tc.path, ContentType: tc.contentType, Payload: tc.payload}
 			enc := env.Encode()
 			got, err := DecodeEnvelope(enc)
 			if err != nil {
@@ -28,6 +32,12 @@ func TestEnvelopeRoundTrip(t *testing.T) {
 			}
 			if got.ReqID != tc.reqID {
 				t.Errorf("reqID: got %q, want %q", got.ReqID, tc.reqID)
+			}
+			if got.Path != tc.path {
+				t.Errorf("path: got %q, want %q", got.Path, tc.path)
+			}
+			if got.ContentType != tc.contentType {
+				t.Errorf("content type: got %q, want %q", got.ContentType, tc.contentType)
 			}
 			if !bytes.Equal(got.Payload, tc.payload) {
 				t.Errorf("payload mismatch: got %q, want %q", got.Payload, tc.payload)
@@ -44,6 +54,10 @@ func TestDecodeEnvelopeErrors(t *testing.T) {
 	}{
 		{"empty", []byte{}, ErrEnvTooShort},
 		{"truncated reqID", []byte{5, 'a', 'b'}, ErrReqIDTruncated},
+		{"missing path length", []byte{1, 'x'}, ErrHeaderTruncated},
+		{"truncated path", []byte{1, 'x', 5, 'a'}, ErrHeaderTruncated},
+		{"truncated content type short", []byte{1, 'x', 0, 2, 'b'}, ErrHeaderTruncated},
+		{"truncated content type", []byte{1, 'x', 0, 3, 'b', 'c'}, ErrHeaderTruncated},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

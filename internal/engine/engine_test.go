@@ -6,11 +6,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/samgw/linguine/internal/protocol"
 )
 
 func TestProxyEngineStreamsBody(t *testing.T) {
 	want := "data: {\"a\":1}\n\ndata: {\"a\":2}\n\ndata: [DONE]\n\n"
+	var gotPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
@@ -23,8 +27,8 @@ func TestProxyEngineStreamsBody(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	eng := NewProxyEngine(srv.URL)
-	body, err := eng.Proxy(context.Background(), []byte(`{"stream":true}`))
+	eng := NewProxyEngine(srv.URL + "/v1/chat/completions")
+	body, err := eng.Proxy(context.Background(), protocol.IngressChatCompletions, []byte(`{"stream":true}`))
 	if err != nil {
 		t.Fatalf("proxy: %v", err)
 	}
@@ -36,6 +40,9 @@ func TestProxyEngineStreamsBody(t *testing.T) {
 	if string(got) != want {
 		t.Errorf("body:\n got %q\nwant %q", got, want)
 	}
+	if gotPath != "/v1/chat/completions" {
+		t.Errorf("upstream path: got %q want /v1/chat/completions", gotPath)
+	}
 }
 
 func TestProxyEngineUpstreamError(t *testing.T) {
@@ -45,7 +52,30 @@ func TestProxyEngineUpstreamError(t *testing.T) {
 	defer srv.Close()
 
 	eng := NewProxyEngine(srv.URL)
-	if _, err := eng.Proxy(context.Background(), []byte(`{}`)); err == nil {
+	if _, err := eng.Proxy(context.Background(), "", []byte(`{}`)); err == nil {
 		t.Error("expected error for upstream 500")
+	}
+}
+
+func TestProxyEngineMapsOtherIngressPathsOntoBase(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"text":"hi"}`))
+	}))
+	defer srv.Close()
+
+	eng := NewProxyEngine(srv.URL + "/v1/chat/completions")
+	body, err := eng.Proxy(context.Background(), protocol.IngressAudioTranscriptions, []byte("multipart-body"))
+	if err != nil {
+		t.Fatalf("proxy: %v", err)
+	}
+	defer body.Close()
+	if _, err := io.ReadAll(body); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if gotPath != "/v1/audio/transcriptions" {
+		t.Errorf("upstream path: got %q want /v1/audio/transcriptions", gotPath)
 	}
 }

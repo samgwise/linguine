@@ -243,6 +243,11 @@ requested model; the first-listed engine is the fallback. The router dispatches
 to nodes whose advertised catalog claims the requested model, and answers 503
 with `no worker serving model …` when none does.
 
+Audio works the same way: `POST /v1/audio/transcriptions` (OpenAI multipart
+form) is routed to a node whose catalog claims the form's `model` — pin the
+model names on your whisper.cpp engine with `serves` — and proxied to that
+engine's transcription endpoint. Replies are buffered JSON.
+
 ### 6. Call it
 
 ```sh

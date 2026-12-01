@@ -1,10 +1,25 @@
 package protocol
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"mime"
+	"mime/multipart"
+	"strings"
+)
 
-// ParseModel extracts the "model" field from an OpenAI-style request body.
-// It returns an empty string when the body has no parseable model field,
-// so callers can treat unlabelled requests as untargeted.
+// Ingress paths the router exposes. A dispatch envelope's Path tells the
+// worker which one a job arrived on, so the worker can proxy to the matching
+// upstream endpoint and pick the right provider engine.
+const (
+	IngressChatCompletions     = "/v1/chat/completions"
+	IngressAudioTranscriptions = "/v1/audio/transcriptions"
+)
+
+// ParseModel extracts the "model" field from an OpenAI-style JSON request
+// body. It returns an empty string when the body has no parseable model
+// field, so callers can treat unlabelled requests as untargeted.
 func ParseModel(body []byte) string {
 	var v struct {
 		Model string `json:"model"`
@@ -13,4 +28,41 @@ func ParseModel(body []byte) string {
 		return ""
 	}
 	return v.Model
+}
+
+// ParseFormModel extracts the "model" field from a multipart form body (the
+// audio endpoints), given the request's Content-Type for the boundary. File
+// parts are streamed and discarded, never buffered. It returns an empty
+// string when the form has no parseable model field.
+func ParseFormModel(body []byte, contentType string) string {
+	_, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return ""
+	}
+	mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	for {
+		part, err := mr.NextRawPart()
+		if err != nil {
+			return ""
+		}
+		if part.FormName() == "model" {
+			v, err := io.ReadAll(io.LimitReader(part, 4096))
+			if err != nil {
+				return ""
+			}
+			return strings.TrimSpace(string(v))
+		}
+		// Skip the rest of this part (e.g. the audio file) without
+		// buffering it.
+		_, _ = io.Copy(io.Discard, part)
+	}
+}
+
+// RequestModel extracts the model a request targets: the JSON body field for
+// the chat endpoints, the multipart form field for the audio endpoints.
+func RequestModel(path, contentType string, body []byte) string {
+	if path == IngressAudioTranscriptions {
+		return ParseFormModel(body, contentType)
+	}
+	return ParseModel(body)
 }
