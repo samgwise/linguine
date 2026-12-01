@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/samgw/linguine/internal/catalog"
+	"github.com/samgw/linguine/internal/engine"
 	"github.com/samgw/linguine/internal/testutil"
 	"github.com/samgw/linguine/internal/worker"
 )
@@ -51,6 +53,138 @@ func (h *testHarness) startMarkerDaemon(t *testing.T, nodeID, engineURL string) 
 	go func() { _ = d.Run(ctx) }()
 	t.Cleanup(func() { cancel(); _ = d.Close() })
 	return d
+}
+
+// catalogStreamStub serves a /v1/models catalog advertising the given models
+// and streams the marker on any other path, so one stub backs both the
+// daemon's catalog probe and its dispatched jobs.
+func catalogStreamStub(t *testing.T, marker string, models []string) *httptest.Server {
+	t.Helper()
+	catalogJSON := `{"data":[`
+	for i, m := range models {
+		if i > 0 {
+			catalogJSON += ","
+		}
+		catalogJSON += `{"id":"` + m + `"}`
+	}
+	catalogJSON += `]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/models" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(catalogJSON))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "data: {\"marker\":\""+marker+"\"}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// startCatalogDaemon enrolls a worker whose engine advertises the given
+// models on /v1/models and streams its node name as the completion marker.
+func (h *testHarness) startCatalogDaemon(t *testing.T, nodeID string, models []string) {
+	t.Helper()
+	stub := catalogStreamStub(t, nodeID, models)
+	probe := catalog.NewProbe(stub.URL)
+	// Prime the probe synchronously so the worker's first heartbeat already
+	// carries the catalog (avoids a registration race in the assertions).
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := probe.Refresh(ctx); err != nil {
+		cancel()
+		t.Fatalf("prime probe: %v", err)
+	}
+	_, token, err := h.enrollments.Create(context.Background(), nodeID, 0)
+	if err != nil {
+		cancel()
+		t.Fatalf("create enrollment: %v", err)
+	}
+	d, err := worker.NewDaemon(h.nngAddr, nodeID, token,
+		worker.NewEngineRegistry(worker.RegisteredEngine{
+			Name:   nodeID,
+			Engine: engine.NewProxyEngine(stub.URL + "/v1/chat/completions"),
+			Probe:  probe,
+		}),
+		worker.WithHeartbeatInterval(100*time.Millisecond))
+	if err != nil {
+		cancel()
+		t.Fatalf("new daemon: %v", err)
+	}
+	go func() { _ = d.Run(ctx) }()
+	t.Cleanup(func() { cancel(); _ = d.Close() })
+}
+
+// TestE2EModelRouting proves model-aware dispatch: each model lands on the
+// node whose catalog claims it, and an unclaimed model gets a specific 503
+// rather than being dispatched to an arbitrary worker.
+func TestE2EModelRouting(t *testing.T) {
+	h := setup(t, 0)
+	h.startCatalogDaemon(t, "node-llama", []string{"llama-3.1-8b"})
+	h.startCatalogDaemon(t, "node-whisper", []string{"whisper-large-v3"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ln, err := h.server.Start(ctx)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer h.server.Shutdown()
+	url := "http://" + ln.Addr().String() + "/v1/chat/completions"
+
+	// A whisper-model request must be served by the whisper node.
+	resp := waitForWorker(t, h, url, `{"model":"whisper-large-v3","stream":true}`)
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "node-whisper") {
+		t.Errorf("whisper request: got %d %q, want 200 served by node-whisper", resp.StatusCode, body)
+	}
+
+	// And the llama-model request must stay on the llama node.
+	resp2 := waitForWorker(t, h, url, `{"model":"llama-3.1-8b","stream":true}`)
+	body2, err := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if resp2.StatusCode != http.StatusOK || !strings.Contains(string(body2), "node-llama") {
+		t.Errorf("llama request: got %d %q, want 200 served by node-llama", resp2.StatusCode, body2)
+	}
+
+	// An unclaimed model gets a specific 503 once the fleet is registered
+	// (waitForWorker's retries would mask it, so request directly).
+	req := func() *http.Request {
+		t.Helper()
+		r, err := http.NewRequest("POST", url, strings.NewReader(`{"model":"gpt-4o","stream":true}`))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		r.Header.Set("Authorization", "Bearer "+h.key)
+		return r
+	}
+	unknown, err := (&http.Client{Timeout: 5 * time.Second}).Do(req())
+	if err != nil {
+		t.Fatalf("unknown model request: %v", err)
+	}
+	unknownBody, err := io.ReadAll(unknown.Body)
+	unknown.Body.Close()
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if unknown.StatusCode != http.StatusServiceUnavailable || !strings.Contains(string(unknownBody), "no worker serving model") {
+		t.Errorf("unknown model: got %d %q, want 503 with a no-worker-serving message", unknown.StatusCode, unknownBody)
+	}
 }
 
 func postStream(t *testing.T, h *testHarness, url string) (string, int) {

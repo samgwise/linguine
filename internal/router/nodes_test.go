@@ -197,5 +197,104 @@ func TestSnapshotReturnsAllNodes(t *testing.T) {
 	}
 }
 
+func TestSelectNodeForModelPicksServingNode(t *testing.T) {
+	r := newTestRegistry(t, time.Minute)
+	now := time.Now()
+	r.upsert(&nodeEntry{
+		id: "llama-node", pipe: 1, activeRequests: 0, lastSeen: now,
+		catalog: []protocol.CatalogEntry{{Name: "llama-3.1-8b", Provider: "ollama"}},
+	})
+	r.upsert(&nodeEntry{
+		id: "whisper-node", pipe: 2, activeRequests: 5, lastSeen: now,
+		catalog: []protocol.CatalogEntry{{Name: "whisper-large-v3", Provider: "whisper"}},
+	})
+
+	got, ok := r.selectNodeForModel("whisper-large-v3")
+	if !ok {
+		t.Fatal("expected a node, got none")
+	}
+	if got.id != "whisper-node" {
+		t.Errorf("selected: got %q want whisper-node (only serving node)", got.id)
+	}
+}
+
+func TestSelectNodeForModelFewestAmongServing(t *testing.T) {
+	r := newTestRegistry(t, time.Minute)
+	now := time.Now()
+	r.upsert(&nodeEntry{
+		id: "gpu-a", pipe: 1, activeRequests: 4, lastSeen: now,
+		catalog: []protocol.CatalogEntry{{Name: "llama-3.1-8b", Provider: "ollama"}},
+	})
+	r.upsert(&nodeEntry{
+		id: "gpu-b", pipe: 2, activeRequests: 1, lastSeen: now,
+		catalog: []protocol.CatalogEntry{{Name: "llama-3.1-8b", Provider: "ollama"}},
+	})
+
+	got, ok := r.selectNodeForModel("llama-3.1-8b")
+	if !ok {
+		t.Fatal("expected a node, got none")
+	}
+	if got.id != "gpu-b" {
+		t.Errorf("selected: got %q want gpu-b (fewest among serving)", got.id)
+	}
+}
+
+func TestSelectNodeForModelSkipsStale(t *testing.T) {
+	r := newTestRegistry(t, 50*time.Millisecond)
+	now := time.Now()
+	r.upsert(&nodeEntry{
+		id: "stale-whisper", pipe: 1, activeRequests: 0, lastSeen: now.Add(-time.Hour),
+		catalog: []protocol.CatalogEntry{{Name: "whisper-large-v3", Provider: "whisper"}},
+	})
+	r.upsert(&nodeEntry{
+		id: "fresh-llama", pipe: 2, activeRequests: 0, lastSeen: now,
+		catalog: []protocol.CatalogEntry{{Name: "llama-3.1-8b", Provider: "ollama"}},
+	})
+	time.Sleep(60 * time.Millisecond)
+
+	// The only whisper-serving node is stale; the fresh node doesn't claim
+	// the model, so the request must fail selection rather than misroute.
+	if _, ok := r.selectNodeForModel("whisper-large-v3"); ok {
+		t.Error("expected no node for a model whose only serving node is stale")
+	}
+}
+
+func TestSelectNodeForModelNoNodeServes(t *testing.T) {
+	r := newTestRegistry(t, time.Minute)
+	r.upsert(&nodeEntry{
+		id: "a", pipe: 1, lastSeen: time.Now(),
+		catalog: []protocol.CatalogEntry{{Name: "llama-3.1-8b", Provider: "ollama"}},
+	})
+	if _, ok := r.selectNodeForModel("gpt-4o"); ok {
+		t.Error("expected no node for an unclaimed model")
+	}
+	// A node advertising no catalog at all is never model-targeted.
+	r.upsert(&nodeEntry{id: "no-catalog", pipe: 2, lastSeen: time.Now()})
+	if _, ok := r.selectNodeForModel("anything"); ok {
+		t.Error("expected no node for a model with no catalog claim anywhere")
+	}
+}
+
+func TestSelectNodeForModelEmptyFallsBackToLeastConnections(t *testing.T) {
+	r := newTestRegistry(t, time.Minute)
+	now := time.Now()
+	r.upsert(&nodeEntry{
+		id: "busy", pipe: 1, activeRequests: 9, lastSeen: now,
+		catalog: []protocol.CatalogEntry{{Name: "llama-3.1-8b", Provider: "ollama"}},
+	})
+	r.upsert(&nodeEntry{
+		id: "idle", pipe: 2, activeRequests: 0, lastSeen: now,
+		catalog: []protocol.CatalogEntry{{Name: "mistral-7b", Provider: "ollama"}},
+	})
+
+	got, ok := r.selectNodeForModel("")
+	if !ok {
+		t.Fatal("expected a node, got none")
+	}
+	if got.id != "idle" {
+		t.Errorf("selected: got %q want idle (untargeted falls back to least connections)", got.id)
+	}
+}
+
 // Ensure mesh import is retained for the pipe type.
 var _ mesh.PipeID

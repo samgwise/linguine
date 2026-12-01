@@ -248,6 +248,45 @@ func (r *nodeRegistry) selectLeastConnections() (*nodeEntry, bool) {
 	return best, best != nil
 }
 
+// selectNodeForModel returns the non-stale node serving the requested model
+// with the fewest active requests, tie-broken by insertion order. An empty
+// model means the request is untargeted and falls back to plain
+// least-connections selection. Returns false when no online node claims the
+// model — a node that advertises no catalog is never selected for a
+// model-targeted request, since dispatching to it would misroute the job.
+func (r *nodeRegistry) selectNodeForModel(model string) (*nodeEntry, bool) {
+	if model == "" {
+		return r.selectLeastConnections()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	var best *nodeEntry
+	for _, id := range r.order {
+		e := r.byID[id]
+		if now.Sub(e.lastSeen) > r.staleAfter {
+			continue
+		}
+		if !nodeServes(e.catalog, model) {
+			continue
+		}
+		if best == nil || e.activeRequests < best.activeRequests {
+			best = e
+		}
+	}
+	return best, best != nil
+}
+
+// nodeServes reports whether the node's advertised catalog claims the model.
+func nodeServes(catalog []protocol.CatalogEntry, model string) bool {
+	for _, m := range catalog {
+		if m.Name == model {
+			return true
+		}
+	}
+	return false
+}
+
 // snapshot returns a slice copy of all current node entries for the dashboard.
 func (r *nodeRegistry) snapshot() []nodeEntry {
 	r.mu.Lock()

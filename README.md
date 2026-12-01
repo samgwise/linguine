@@ -239,7 +239,9 @@ serves = ["whisper-large-v3-turbo"]   # pin model names for backends with unhelp
 
 Each engine gets its own catalog probe, and the worker routes each dispatched
 request to the engine whose `serves` list (or probed catalog) claims the
-requested model; the first-listed engine is the fallback.
+requested model; the first-listed engine is the fallback. The router dispatches
+to nodes whose advertised catalog claims the requested model, and answers 503
+with `no worker serving model …` when none does.
 
 ### 6. Call it
 

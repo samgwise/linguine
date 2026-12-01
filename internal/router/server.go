@@ -260,9 +260,16 @@ func (s *Server) handleChatCompletions(c fiber.Ctx) error {
 		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": fiber.Map{"message": err.Error()}})
 	}
 	body := c.Body()
-	node, ok := s.nodes.selectLeastConnections()
+	model := protocol.ParseModel(body)
+	node, ok := s.nodes.selectNodeForModel(model)
 	if !ok {
-		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": fiber.Map{"message": "no worker available"}})
+		// A targeted request that no node claims gets a specific message so
+		// clients can tell a missing model apart from an empty fleet.
+		message := "no worker available"
+		if model != "" {
+			message = fmt.Sprintf("no worker serving model %q", model)
+		}
+		return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": fiber.Map{"message": message}})
 	}
 	reqID := uuid.NewString()
 	ch := make(chan *protocol.Frame, sessionBufferSize)
