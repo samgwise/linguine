@@ -16,6 +16,9 @@ const (
 	IngressChatCompletions     = "/v1/chat/completions"
 	IngressAudioTranscriptions = "/v1/audio/transcriptions"
 	IngressEmbeddings          = "/v1/embeddings"
+	// IngressSystemOne serves decision models (Ollama's Jev-style API):
+	// JSON bodies naming a model, answered as buffered JSON.
+	IngressSystemOne = "/v1/systemone"
 )
 
 // ParseModel extracts the "model" field from an OpenAI-style JSON request

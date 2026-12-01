@@ -200,9 +200,9 @@ func defaultWorkerConfig() *WorkerConfig {
 		Router: WorkerRouterConfig{
 			NNGAddr: "wss://127.0.0.1:9000/mesh",
 		},
-		Engine: WorkerEngineConfig{
-			URL: "http://127.0.0.1:8080/v1/chat/completions",
-		},
+		// No built-in engine: the effective engine set comes from the
+		// operator's `engine` shorthand or [[engines]] list, and validation
+		// requires at least one.
 	}
 }
 

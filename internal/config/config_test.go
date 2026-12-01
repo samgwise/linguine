@@ -132,6 +132,7 @@ func TestRouterRejectsNonWSMeshScheme(t *testing.T) {
 func TestWorkerDefaults(t *testing.T) {
 	t.Setenv("LINGUINE_WORKER_NODE_ID", "node-1")
 	t.Setenv("LINGUINE_WORKER_ENROLLMENT_TOKEN", "tok")
+	t.Setenv("LINGUINE_WORKER_ENGINE_URL", "http://env:8080/v1/chat/completions")
 	cfg, err := LoadWorker("")
 	if err != nil {
 		t.Fatalf("load: %v", err)
@@ -139,8 +140,18 @@ func TestWorkerDefaults(t *testing.T) {
 	if cfg.Router.NNGAddr != "wss://127.0.0.1:9000/mesh" {
 		t.Errorf("router.nng_addr default: got %q", cfg.Router.NNGAddr)
 	}
-	if cfg.Engine.URL != "http://127.0.0.1:8080/v1/chat/completions" {
-		t.Errorf("engine.url default: got %q", cfg.Engine.URL)
+	if cfg.Engine.URL != "http://env:8080/v1/chat/completions" {
+		t.Errorf("engine.url from env: got %q", cfg.Engine.URL)
+	}
+}
+
+func TestWorkerLoadFailsWithoutEngine(t *testing.T) {
+	// No engine shorthand or [[engines]] list: loading must fail even with
+	// the identity fields present.
+	t.Setenv("LINGUINE_WORKER_NODE_ID", "node-1")
+	t.Setenv("LINGUINE_WORKER_ENROLLMENT_TOKEN", "tok")
+	if _, err := LoadWorker(""); err == nil {
+		t.Error("expected validation error when no engine is configured")
 	}
 }
 
@@ -154,6 +165,7 @@ func TestWorkerValidateRequiresFields(t *testing.T) {
 func TestWorkerProxyAndFingerprintEnv(t *testing.T) {
 	t.Setenv("LINGUINE_WORKER_NODE_ID", "node-1")
 	t.Setenv("LINGUINE_WORKER_ENROLLMENT_TOKEN", "tok")
+	t.Setenv("LINGUINE_WORKER_ENGINE_URL", "http://env:8080/v1/chat/completions")
 	t.Setenv("LINGUINE_WORKER_ROUTER_HTTP_PROXY", "http://corp-proxy:3128")
 	t.Setenv("LINGUINE_WORKER_ROUTER_TLS_FINGERPRINT", "sha256/abc=")
 	cfg, err := LoadWorker("")

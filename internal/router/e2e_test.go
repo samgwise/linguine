@@ -88,6 +88,12 @@ func catalogStreamStub(t *testing.T, marker string, models []string) *httptest.S
 			_, _ = io.WriteString(w, `{"data":[{"embedding":[0.1,0.2],"index":0}],"model":"`+marker+`"}`)
 			return
 		}
+		if r.URL.Path == "/v1/systemone" {
+			// Decision models answer as buffered JSON, not SSE.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"model":"`+marker+`","answers":{"verdict":{"type":"noul","noul":0.99}}}`)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
@@ -308,6 +314,46 @@ func TestE2EEmbeddingsRouting(t *testing.T) {
 	resp2, body2 := post(`{"model":"gpt-4o","input":"hi"}`)
 	if resp2.StatusCode != http.StatusServiceUnavailable || !strings.Contains(body2, "no worker serving model") {
 		t.Errorf("unclaimed embeddings model: got %d %q, want 503 with a no-worker-serving message", resp2.StatusCode, body2)
+	}
+}
+
+// TestE2ESystemOneRouting proves the decision-model ingress routes by the
+// JSON model field and replies as buffered JSON.
+func TestE2ESystemOneRouting(t *testing.T) {
+	h := setup(t, 0)
+	h.startCatalogDaemon(t, "node-llama", []string{"llama-3.1-8b"})
+	h.startCatalogDaemon(t, "node-tev1", []string{"tev1:latest"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ln, err := h.server.Start(ctx)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer h.server.Shutdown()
+	base := "http://" + ln.Addr().String()
+
+	// Wait until the fleet is registered via a chat request.
+	waitResp := waitForWorker(t, h, base+"/v1/chat/completions", `{"model":"tev1:latest","stream":true}`)
+	waitResp.Body.Close()
+
+	body := `{"model":"tev1:latest","state":"I was charged twice.","questions":{"verdict":{"type":"noul","instructions":"Is a refund being requested?"}}}`
+	req, err := http.NewRequest("POST", base+"/v1/systemone", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+h.key)
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("systemone request: %v", err)
+	}
+	defer resp.Body.Close()
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(got), "node-tev1") {
+		t.Errorf("systemone: got %d %q, want 200 served by node-tev1", resp.StatusCode, got)
 	}
 }
 

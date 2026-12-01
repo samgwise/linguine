@@ -247,8 +247,9 @@ Audio works the same way: `POST /v1/audio/transcriptions` (OpenAI multipart
 form) is routed to a node whose catalog claims the form's `model` — pin the
 model names on your whisper.cpp engine with `serves` — and proxied to that
 engine's transcription endpoint. Text embeddings ride the shared handler too:
-`POST /v1/embeddings` routes by the JSON `model` field exactly like chat.
-Both answer as buffered JSON.
+`POST /v1/embeddings` routes by the JSON `model` field exactly like chat, as
+does decision-model traffic via Ollama's Jev-style `POST /v1/systemone`
+(e.g. a local `tev1` or `nimble`). All of these answer as buffered JSON.
 
 ### 6. Call it
 
