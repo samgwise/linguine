@@ -224,7 +224,7 @@ func (d *Daemon) sendHeartbeat() {
 	if cat := d.engines.Catalog(); len(cat) > 0 {
 		hb.Catalog = cat
 		if hb.ActiveModel == "" {
-			hb.ActiveModel = cat[0]
+			hb.ActiveModel = cat[0].Name
 		}
 	}
 	payload, err := json.Marshal(hb)

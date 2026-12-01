@@ -4,6 +4,13 @@ package fleet
 
 import "time"
 
+// CatalogEntry is one model a node claims to serve, attributed to the
+// provider (the worker's configured engine name) advertising it.
+type CatalogEntry struct {
+	Name     string
+	Provider string
+}
+
 // NodeView is a public, read-only view of a connected worker for the admin
 // dashboard. It carries the live telemetry the router's node registry holds
 // in-memory.
@@ -19,7 +26,7 @@ type NodeView struct {
 	// auth_failed, inactive, or internal.
 	ClaimReason    string
 	ActiveModel    string
-	Catalog        []string
+	Catalog        []CatalogEntry
 	VRAMTotalMB    uint64
 	VRAMFreeMB     uint64
 	ActiveRequests int

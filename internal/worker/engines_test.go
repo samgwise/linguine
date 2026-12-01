@@ -10,6 +10,7 @@ import (
 
 	"github.com/samgw/linguine/internal/catalog"
 	"github.com/samgw/linguine/internal/engine"
+	"github.com/samgw/linguine/internal/protocol"
 )
 
 // primedProbe builds a probe pre-loaded with the given model list so tests
@@ -49,7 +50,11 @@ func TestRegistryCatalogMergesAndDeduplicates(t *testing.T) {
 		RegisteredEngine{Name: "whisper", Probe: primedProbe(t, []string{"qwen-2.5", "whisper-large-v3"})},
 	)
 	got := r.Catalog()
-	want := []string{"llama-3.1-8b", "qwen-2.5", "whisper-large-v3"}
+	want := []protocol.CatalogEntry{
+		{Name: "llama-3.1-8b", Provider: "ollama"},
+		{Name: "qwen-2.5", Provider: "ollama"}, // first engine wins the collision
+		{Name: "whisper-large-v3", Provider: "whisper"},
+	}
 	if !slices.Equal(got, want) {
 		t.Errorf("catalog: got %v want %v", got, want)
 	}
@@ -62,7 +67,7 @@ func TestRegistryCatalogServesEngineAdvertisesExactlyItsClaims(t *testing.T) {
 		Serves: []string{"whisper-large-v3-turbo"},
 	})
 	got := r.Catalog()
-	want := []string{"whisper-large-v3-turbo"}
+	want := []protocol.CatalogEntry{{Name: "whisper-large-v3-turbo", Provider: "whisper"}}
 	if !slices.Equal(got, want) {
 		t.Errorf("catalog: got %v want %v", got, want)
 	}

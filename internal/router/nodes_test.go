@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/samgw/linguine/internal/mesh"
+	"github.com/samgw/linguine/internal/protocol"
 	"github.com/samgw/linguine/internal/store"
 )
 
@@ -98,8 +99,11 @@ func TestUpsertPersistsActiveModel(t *testing.T) {
 		tokenID:     "tok-1",
 		pipe:        7,
 		activeModel: "llama-3.1-8b-instruct",
-		catalog:     []string{"llama-3.1-8b-instruct", "mistral-7b"},
-		lastSeen:    time.Now(),
+		catalog: []protocol.CatalogEntry{
+			{Name: "llama-3.1-8b-instruct", Provider: "ollama"},
+			{Name: "mistral-7b", Provider: "ollama"},
+		},
+		lastSeen: time.Now(),
 	})
 
 	// The node row must reflect active_model and online status.
@@ -124,7 +128,7 @@ func TestUpsertSyncsCatalogOnChange(t *testing.T) {
 		id:       "node-c",
 		tokenID:  "tok-c",
 		pipe:     9,
-		catalog:  []string{"m1", "m2"},
+		catalog:  []protocol.CatalogEntry{{Name: "m1", Provider: "ollama"}, {Name: "m2", Provider: "ollama"}},
 		lastSeen: time.Now(),
 	})
 
@@ -146,7 +150,7 @@ func TestUpsertSyncsCatalogOnChange(t *testing.T) {
 		id:       "node-c",
 		tokenID:  "tok-c",
 		pipe:     9,
-		catalog:  []string{"m1", "m2"},
+		catalog:  []protocol.CatalogEntry{{Name: "m1", Provider: "ollama"}, {Name: "m2", Provider: "ollama"}},
 		lastSeen: time.Now(),
 	})
 	// A different pipe for the same id is an edge case we don't exercise here;
@@ -157,11 +161,22 @@ func TestUpsertSyncsCatalogOnChange(t *testing.T) {
 		id:       "node-c",
 		tokenID:  "tok-c",
 		pipe:     9,
-		catalog:  []string{"m1", "m2", "m3"},
+		catalog:  []protocol.CatalogEntry{{Name: "m1", Provider: "ollama"}, {Name: "m2", Provider: "ollama"}, {Name: "m3", Provider: "whisper"}},
 		lastSeen: time.Now(),
 	})
 	if got := countModels(); got != 3 {
 		t.Errorf("catalog rows after change: got %d want 3", got)
+	}
+
+	// Provider attribution must be persisted alongside the model name.
+	var provider, modelName string
+	if err := r.db.QueryRow(
+		`SELECT provider, model_name FROM node_model_catalogs WHERE node_id = ? ORDER BY model_name LIMIT 1`, "node-c",
+	).Scan(&provider, &modelName); err != nil {
+		t.Fatalf("query catalog: %v", err)
+	}
+	if provider != "ollama" || modelName != "m1" {
+		t.Errorf("catalog attribution: got (%q, %q) want (ollama, m1)", provider, modelName)
 	}
 }
 

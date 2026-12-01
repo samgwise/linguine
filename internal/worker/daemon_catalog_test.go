@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -77,14 +78,12 @@ func TestDaemonAdvertisesCatalog(t *testing.T) {
 	if hb.ActiveModel != "llama-3.1-8b" {
 		t.Errorf("active_model: got %q want llama-3.1-8b (first catalog entry)", hb.ActiveModel)
 	}
-	want := []string{"llama-3.1-8b", "mistral-7b"}
-	if len(hb.Catalog) != len(want) {
-		t.Fatalf("catalog: got %v want %v", hb.Catalog, want)
+	want := []protocol.CatalogEntry{
+		{Name: "llama-3.1-8b", Provider: "default"},
+		{Name: "mistral-7b", Provider: "default"},
 	}
-	for i := range want {
-		if hb.Catalog[i] != want[i] {
-			t.Errorf("catalog[%d]: got %q want %q", i, hb.Catalog[i], want[i])
-		}
+	if !slices.Equal(hb.Catalog, want) {
+		t.Errorf("catalog: got %v want %v", hb.Catalog, want)
 	}
 	_ = pipe
 }

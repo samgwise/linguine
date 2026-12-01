@@ -58,8 +58,12 @@ func newTestServer(t *testing.T) (*Server, *sql.DB, string) {
 	nodes := func() []fleet.NodeView {
 		return []fleet.NodeView{{
 			ID: "node-1", Status: "online", ActiveModel: "llama-3.1-8b",
-			Catalog: []string{"llama-3.1-8b", "mistral-7b"}, VRAMTotalMB: 24576,
-			VRAMFreeMB: 18200, ActiveRequests: 2, EstimatedTPS: 42.5,
+			Catalog: []fleet.CatalogEntry{
+				{Name: "llama-3.1-8b", Provider: "default"},
+				{Name: "mistral-7b", Provider: "default"},
+			},
+			VRAMTotalMB: 24576,
+			VRAMFreeMB:  18200, ActiveRequests: 2, EstimatedTPS: 42.5,
 			LastHeartbeat: time.Now(),
 		}}
 	}
@@ -492,7 +496,7 @@ func TestXSSRendering(t *testing.T) {
 			ID:          "<script>alert('node')</script>",
 			Status:      "online",
 			ActiveModel: "<img src=x onerror=alert('model')>",
-			Catalog:     []string{"<script>alert('cat')</script>"},
+			Catalog:     []fleet.CatalogEntry{{Name: "<script>alert('cat')</script>", Provider: "evil"}},
 		}}
 	}
 	if _, err := db.Exec(

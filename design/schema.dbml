@@ -64,14 +64,15 @@ Table node_model_catalogs {
   id              integer [pk, increment]
   node_id          text [not null, ref: > nodes.id, note: 'Cascade delete when node is removed']
   model_name       text [not null, note: 'Model id advertised by the engine /v1/models endpoint']
+  provider         text [not null, default: `''`, note: "Configured engine name on the worker claiming the model (provider attribution)"]
   file_size_bytes  integer [note: 'Size on disk for load-time estimation; nullable in Phase 1a']
   last_scanned_at  datetime [not null, default: `CURRENT_TIMESTAMP`]
 
   indexes {
-    (node_id, model_name) [unique]
+    (node_id, provider, model_name) [unique]
   }
 
-  Note: 'Catalog of models each worker can serve, probed from the local engine. Kept in sync by the router on heartbeat.'
+  Note: 'Catalog of models each worker can serve, attributed to the provider engine that claims them (a worker may run several, e.g. Ollama and whisper.cpp). Kept in sync by the router on heartbeat.'
 }
 
 // ----------------------------------------------------------------------------

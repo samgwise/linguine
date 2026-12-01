@@ -7,6 +7,7 @@ import (
 
 	"github.com/samgw/linguine/internal/catalog"
 	"github.com/samgw/linguine/internal/engine"
+	"github.com/samgw/linguine/internal/protocol"
 )
 
 // RegisteredEngine is one configured provider endpoint: the proxy engine,
@@ -37,20 +38,26 @@ func NewEngineRegistry(engines ...RegisteredEngine) *EngineRegistry {
 }
 
 // Catalog merges every engine's claimed models into a deduplicated,
-// order-stable list for the heartbeat.
-func (r *EngineRegistry) Catalog() []string {
+// order-stable list for the heartbeat, attributing each model to the engine
+// (provider) that claims it. The first engine claiming a model name wins —
+// mirroring Select's collision rule — so the advertised catalog matches what
+// dispatch will actually do.
+func (r *EngineRegistry) Catalog() []protocol.CatalogEntry {
 	if r == nil {
 		return nil
 	}
 	seen := make(map[string]bool)
-	var out []string
+	var out []protocol.CatalogEntry
 	for _, e := range r.engines {
+		claim := func(m string) {
+			if m != "" && !seen[m] {
+				seen[m] = true
+				out = append(out, protocol.CatalogEntry{Name: m, Provider: e.Name})
+			}
+		}
 		if len(e.Serves) > 0 {
 			for _, m := range e.Serves {
-				if !seen[m] {
-					seen[m] = true
-					out = append(out, m)
-				}
+				claim(m)
 			}
 			continue
 		}
@@ -59,10 +66,7 @@ func (r *EngineRegistry) Catalog() []string {
 		}
 		models, _ := e.Probe.Current()
 		for _, m := range models {
-			if !seen[m] {
-				seen[m] = true
-				out = append(out, m)
-			}
+			claim(m)
 		}
 	}
 	return out

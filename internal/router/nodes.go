@@ -23,7 +23,7 @@ type nodeEntry struct {
 	// heartbeat (connecting/registered/degraded; empty from older workers).
 	connectionState string
 	activeModel     string
-	catalog         []string
+	catalog         []protocol.CatalogEntry
 
 	// Volatile telemetry — in-memory only.
 	vramTotalMB         uint64
@@ -35,7 +35,7 @@ type nodeEntry struct {
 	pinnedSessions      []string // Phase 2: nil in 1a
 
 	lastSeen      time.Time
-	syncedCatalog []string // last catalog written to node_model_catalogs
+	syncedCatalog []protocol.CatalogEntry // last catalog written to node_model_catalogs
 }
 
 // claimEntry is a rejected-but-persisting connection attempt: a worker whose
@@ -185,7 +185,7 @@ func (r *nodeRegistry) persist(e *nodeEntry) {
 	}
 }
 
-func catalogChanged(a, b []string) bool {
+func catalogChanged(a, b []protocol.CatalogEntry) bool {
 	if len(a) != len(b) {
 		return true
 	}
@@ -212,8 +212,8 @@ func (r *nodeRegistry) syncCatalog(e *nodeEntry) {
 	}
 	for _, m := range e.catalog {
 		if _, err := tx.Exec(
-			`INSERT INTO node_model_catalogs (node_id, model_name) VALUES (?, ?)`,
-			e.id, m,
+			`INSERT INTO node_model_catalogs (node_id, provider, model_name) VALUES (?, ?, ?)`,
+			e.id, m.Provider, m.Name,
 		); err != nil {
 			_ = tx.Rollback()
 			fmt.Printf("[router] sync catalog insert: %v\n", err)
@@ -224,7 +224,7 @@ func (r *nodeRegistry) syncCatalog(e *nodeEntry) {
 		fmt.Printf("[router] sync catalog commit: %v\n", err)
 		return
 	}
-	e.syncedCatalog = append([]string(nil), e.catalog...)
+	e.syncedCatalog = append([]protocol.CatalogEntry(nil), e.catalog...)
 }
 
 // selectLeastConnections returns the non-stale node with the smallest
@@ -259,6 +259,15 @@ func (r *nodeRegistry) snapshot() []nodeEntry {
 	return out
 }
 
+// catalogView converts the wire catalog into the dashboard's view type.
+func catalogView(entries []protocol.CatalogEntry) []fleet.CatalogEntry {
+	out := make([]fleet.CatalogEntry, 0, len(entries))
+	for _, m := range entries {
+		out = append(out, fleet.CatalogEntry{Name: m.Name, Provider: m.Provider})
+	}
+	return out
+}
+
 // NodesSnapshot returns a public view of all current nodes for the admin
 // dashboard. The slice is ordered by insertion.
 func (s *Server) NodesSnapshot() []fleet.NodeView {
@@ -280,7 +289,7 @@ func (s *Server) NodesSnapshot() []fleet.NodeView {
 			Status:          status,
 			ConnectionState: e.connectionState,
 			ActiveModel:     e.activeModel,
-			Catalog:         e.catalog,
+			Catalog:         catalogView(e.catalog),
 			VRAMTotalMB:     e.vramTotalMB,
 			VRAMFreeMB:      e.vramFreeMB,
 			ActiveRequests:  e.activeRequests,

@@ -23,9 +23,21 @@ import (
 
 var funcMap = template.FuncMap{
 	"fmtTime": func(t time.Time) string { return t.Format(time.RFC3339) },
-	"join":    func(xs []string) string { return strings.Join(xs, ", ") },
-	"lower":   strings.ToLower,
-	"orDash":  orDash,
+	// joinCatalog renders a node's attributed catalog compactly for a table
+	// cell: each model as "name (provider)".
+	"joinCatalog": func(entries []fleet.CatalogEntry) string {
+		labels := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if e.Provider == "" {
+				labels = append(labels, e.Name)
+			} else {
+				labels = append(labels, e.Name+" ("+e.Provider+")")
+			}
+		}
+		return strings.Join(labels, ", ")
+	},
+	"lower":  strings.ToLower,
+	"orDash": orDash,
 	// never reports whether a token's expiry is so far in the future that it
 	// is effectively non-expiring (EnrollmentRepo stores 100 years out for
 	// ttl == 0 rather than a NULL expiry).
@@ -320,7 +332,7 @@ const nodesTableSource = `{{define "nodes_table"}}
 <tr><td colspan="8" class="muted">No workers enrolled.</td></tr>
 {{- end}}
 {{range .Nodes}}
-<tr><td><a href="/admin/nodes/{{.ID}}">{{.ID}}</a></td><td><span class="status {{.Status | lower}}">{{statusLabel .}}</span></td><td>{{.ActiveModel | orDash}}</td><td>{{.VRAMFreeMB}} / {{.VRAMTotalMB}}</td><td>{{.ActiveRequests}}</td><td>{{printf "%.1f" .EstimatedTPS}}</td><td>{{.Catalog | join}}</td><td>{{.LastHeartbeat | fmtTime}}</td></tr>
+<tr><td><a href="/admin/nodes/{{.ID}}">{{.ID}}</a></td><td><span class="status {{.Status | lower}}">{{statusLabel .}}</span></td><td>{{.ActiveModel | orDash}}</td><td>{{.VRAMFreeMB}} / {{.VRAMTotalMB}}</td><td>{{.ActiveRequests}}</td><td>{{printf "%.1f" .EstimatedTPS}}</td><td>{{.Catalog | joinCatalog}}</td><td>{{.LastHeartbeat | fmtTime}}</td></tr>
 {{- end}}
 </tbody></table>
 {{end}}`
@@ -341,7 +353,7 @@ const nodeDetailSource = `{{define "content"}}
 <tr><th>Estimated TPS</th><td>{{printf "%.1f" .N.EstimatedTPS}}</td></tr>
 <tr><th>Last heartbeat</th><td>{{.N.LastHeartbeat | fmtTime}}</td></tr>
 </tbody></table></div>
-<div class="card"><h2>Catalog</h2><p>{{.N.Catalog | join}}</p></div>
+<div class="card"><h2>Catalog</h2><p>{{.N.Catalog | joinCatalog}}</p></div>
 {{end}}`
 
 const auditSource = `{{define "content"}}

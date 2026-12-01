@@ -11,7 +11,7 @@ func TestHeartbeatJSONRoundTrip(t *testing.T) {
 		NodeID:          "node-gpu-sydney",
 		EnrollmentToken: "v4.public.token",
 		ActiveModel:     "llama-3.1-8b-instruct",
-		Catalog:         []string{"llama-3.1-8b-instruct", "mistral-7b-v0.3", "deepseek-coder-6.7b"},
+		Catalog:         []CatalogEntry{{Name: "llama-3.1-8b-instruct", Provider: "ollama"}, {Name: "mistral-7b-v0.3", Provider: "ollama"}, {Name: "deepseek-coder-6.7b", Provider: "whisper"}},
 		VRAMTotalMB:     24576,
 		VRAMFreeMB:      18200,
 		ActiveRequests:  2,
@@ -36,7 +36,7 @@ func TestHeartbeatJSONRoundTrip(t *testing.T) {
 	}
 	for i := range hb.Catalog {
 		if got.Catalog[i] != hb.Catalog[i] {
-			t.Errorf("catalog[%d]: got %q want %q", i, got.Catalog[i], hb.Catalog[i])
+			t.Errorf("catalog[%d]: got %+v want %+v", i, got.Catalog[i], hb.Catalog[i])
 		}
 	}
 	if got.VRAMTotalMB != hb.VRAMTotalMB || got.VRAMFreeMB != hb.VRAMFreeMB {
