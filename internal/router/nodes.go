@@ -317,12 +317,39 @@ func (r *nodeRegistry) selectLeastConnections() (*nodeEntry, bool) {
 	return best, best != nil
 }
 
-// selectNodeForModel returns the non-stale node serving the requested model
-// with the fewest active requests, tie-broken by insertion order. An empty
-// model means the request is untargeted and falls back to plain
-// least-connections selection. Returns false when no online node claims the
-// model — a node that advertises no catalog is never selected for a
-// model-targeted request, since dispatching to it would misroute the job.
+// resourceStateActivatable reports whether a resource's lifecycle state
+// allows demand activation right now: cold (start it) or starting (an
+// activation is already under way — joining it beats re-routing).
+func resourceStateActivatable(state string) bool {
+	return state == "cold" || state == "starting"
+}
+
+// nodeActivatableForModel reports whether the node claims the model via a
+// managed resource that can be activated on demand.
+func nodeActivatableForModel(resources []protocol.ResourceEntry, model string) bool {
+	for _, r := range resources {
+		if !resourceStateActivatable(r.State) {
+			continue
+		}
+		for _, m := range r.Models {
+			if m == model {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// selectNodeForModel returns the node to serve the requested model, using
+// two tiers: nodes whose hot catalog claims the model win outright (the
+// model is resident, zero activation cost); otherwise nodes claiming the
+// model via a demand-activatable resource are considered, so a request can
+// trigger local activation. Within a tier, fewest active requests wins,
+// tie-broken by insertion order — dispatches towards a starting resource
+// count as active, so concurrent requests for one cold resource share its
+// activation rather than stacking elsewhere. An empty model means the
+// request is untargeted and falls back to plain least-connections selection.
+// Returns false when no online node claims the model in either tier.
 func (r *nodeRegistry) selectNodeForModel(model string) (*nodeEntry, bool) {
 	if model == "" {
 		return r.selectLeastConnections()
@@ -343,7 +370,48 @@ func (r *nodeRegistry) selectNodeForModel(model string) (*nodeEntry, bool) {
 			best = e
 		}
 	}
+	if best != nil {
+		return best, true
+	}
+	// Cold tier: demand-activatable capacity. Nodes already starting the
+	// resource are preferred over cold ones — joining an in-flight activation
+	// is cheaper than starting a second one elsewhere. Failed and blocked
+	// resources are excluded entirely: their nodes advertise the model but
+	// cannot serve it until the worker recovers the resource.
+	for _, wantState := range []string{"starting", "cold"} {
+		for _, id := range r.order {
+			e := r.byID[id]
+			if now.Sub(e.lastSeen) > r.staleAfter {
+				continue
+			}
+			if !nodeActivatableForModel(e.resources, model) || !nodeResourceInState(e.resources, model, wantState) {
+				continue
+			}
+			if best == nil || e.activeRequests < best.activeRequests {
+				best = e
+			}
+		}
+		if best != nil {
+			return best, true
+		}
+	}
 	return best, best != nil
+}
+
+// nodeResourceInState reports whether the node claims the model via a
+// resource currently in the given state.
+func nodeResourceInState(resources []protocol.ResourceEntry, model, state string) bool {
+	for _, r := range resources {
+		if r.State != state {
+			continue
+		}
+		for _, m := range r.Models {
+			if m == model {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // nodeServes reports whether the node's advertised catalog claims the model.

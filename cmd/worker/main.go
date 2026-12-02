@@ -111,7 +111,12 @@ func main() {
 				Resource: rc.Name,
 			})
 		}
-		if err := manager.Register(ctx, resource.Config{Name: rc.Name, Driver: drv, Models: models}); err != nil {
+		if err := manager.Register(ctx, resource.Config{
+			Name:         rc.Name,
+			Driver:       drv,
+			Models:       models,
+			ReadyTimeout: rc.ReadyTimeout.D(),
+		}); err != nil {
 			log.Fatalf("register resource %s: %v", rc.Name, err)
 		}
 	}

@@ -164,20 +164,19 @@ func mergeClaims(claimed, add []string) []string {
 // the model; anything else falls back to the first engine (the historical
 // single-engine behaviour). Collisions and fallbacks are logged once per
 // model so a misconfigured fleet is visible without flooding the log.
-// Engines whose owning resource is not ready are skipped: dispatching to a
-// cold engine would dial an unreachable endpoint.
+//
+// A Serves claim wins even when its owning resource is cold: that is the
+// demand-activation path — the dispatcher ensures the resource is ready
+// before proxying. Catch-all claims come from probes, which only report
+// running services, so those engines must be advertise()able.
 func (r *EngineRegistry) Select(model string) *RegisteredEngine {
 	if r == nil || len(r.engines) == 0 {
 		return nil
 	}
 	if model != "" {
 		for i := range r.engines {
-			e := &r.engines[i]
-			if slices.Contains(e.Serves, model) {
-				if !r.advertise(e) {
-					continue
-				}
-				return e
+			if slices.Contains(r.engines[i].Serves, model) {
+				return &r.engines[i]
 			}
 		}
 		var first *RegisteredEngine

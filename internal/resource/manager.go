@@ -20,6 +20,10 @@ type Config struct {
 	// engines serve once ready (the serves lists from configuration). Probed
 	// claims are merged later by the caller that owns the probes.
 	Models []string
+	// ReadyTimeout bounds how long one dispatched request waits for the
+	// resource to become ready. Zero means no per-request bound beyond the
+	// caller's context.
+	ReadyTimeout time.Duration
 }
 
 // Entry is a snapshot of one resource's lifecycle state for heartbeat and
@@ -121,6 +125,18 @@ func (m *Manager) StateOf(name string) (State, bool) {
 		return "", false
 	}
 	return r.state, true
+}
+
+// ReadyTimeout returns the per-request readiness wait configured for the
+// resource, and whether the resource exists.
+func (m *Manager) ReadyTimeout(name string) (time.Duration, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.res[name]
+	if !ok {
+		return 0, false
+	}
+	return r.cfg.ReadyTimeout, true
 }
 
 // Snapshot returns every resource's current state in registration order, for

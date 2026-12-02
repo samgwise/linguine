@@ -317,6 +317,17 @@ func (d *Daemon) handleJob(ctx context.Context, backtrace []byte, env *protocol.
 		d.sendFrame(backtrace, env.ReqID, &protocol.Frame{Type: protocol.FrameTypeError, Payload: []byte("no engine configured")})
 		return
 	}
+	// An engine bound to a managed resource may be cold: make the resource
+	// ready before proxying. Concurrent dispatches for the same resource
+	// share one activation (the Manager deduplicates transitions), and the
+	// wait is bounded by the resource's per-request ready timeout so a slow
+	// activation surfaces as a clean error frame, not a hang.
+	if eng.Resource != "" {
+		if err := d.ensureResourceReady(ctx, eng.Resource); err != nil {
+			d.sendFrame(backtrace, env.ReqID, &protocol.Frame{Type: protocol.FrameTypeError, Payload: []byte(err.Error())})
+			return
+		}
+	}
 	body, err := eng.Engine.Proxy(ctx, path, env.Payload)
 	if err != nil {
 		d.sendFrame(backtrace, env.ReqID, &protocol.Frame{Type: protocol.FrameTypeError, Payload: []byte(err.Error())})
@@ -340,6 +351,29 @@ func (d *Daemon) handleJob(ctx context.Context, backtrace []byte, env *protocol.
 			return
 		}
 	}
+}
+
+// ensureResourceReady brings the named managed resource to ready before a
+// dispatched job is proxied, waiting at most the resource's configured
+// ready_timeout. Activation itself is deduplicated by the Manager, so
+// concurrent requests arriving for the same cold resource share the wait.
+func (d *Daemon) ensureResourceReady(ctx context.Context, name string) error {
+	if d.resources == nil {
+		return fmt.Errorf("resource %q is not managed on this worker", name)
+	}
+	if d.resources.Ready(name) {
+		return nil
+	}
+	actCtx := ctx
+	if timeout, ok := d.resources.ReadyTimeout(name); ok && timeout > 0 {
+		var cancel context.CancelFunc
+		actCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	if err := d.resources.Activate(actCtx, name); err != nil {
+		return fmt.Errorf("resource %q is not available: %w", name, err)
+	}
+	return nil
 }
 
 func (d *Daemon) sendFrame(backtrace []byte, reqID string, f *protocol.Frame) {
