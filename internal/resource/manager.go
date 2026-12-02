@@ -51,12 +51,16 @@ type Config struct {
 }
 
 // Entry is a snapshot of one resource's lifecycle state for heartbeat and
-// display.
+// display. The counters are cumulative since worker start.
 type Entry struct {
-	Name   string
-	State  State
-	Models []string
-	Detail string
+	Name             string
+	State            State
+	Models           []string
+	Detail           string
+	Activations      int
+	Evictions        int
+	Failures         int
+	LastActivationMs int64
 }
 
 // managed is the Manager's record for one registered resource.
@@ -81,6 +85,13 @@ type managed struct {
 	failures int
 	// backoffUntil is when a blocked resource may be tried again.
 	backoffUntil time.Time
+	// Lifecycle counters for observability, carried in heartbeats and the
+	// dashboard: successful activations, evictions initiated by the idle
+	// policy, failed activations, and the most recent activation duration.
+	activations       int
+	evictions         int
+	failedActivations int
+	lastActivationMs  int64
 }
 
 // flight tracks one in-flight lifecycle transition. Waiters block on done
@@ -196,10 +207,14 @@ func (m *Manager) Snapshot() []Entry {
 		r := m.res[name]
 		models := slices.Clone(r.cfg.Models)
 		out = append(out, Entry{
-			Name:   name,
-			State:  r.state,
-			Models: models,
-			Detail: r.detail,
+			Name:             name,
+			State:            r.state,
+			Models:           models,
+			Detail:           r.detail,
+			Activations:      r.activations,
+			Evictions:        r.evictions,
+			Failures:         r.failedActivations,
+			LastActivationMs: r.lastActivationMs,
 		})
 	}
 	return out
@@ -270,6 +285,7 @@ func (m *Manager) Activate(ctx context.Context, name string) error {
 	r.flight = f
 	m.setState(r, StateStarting, "")
 	driver := r.cfg.Driver
+	started := time.Now()
 	m.mu.Unlock()
 
 	err := driver.Activate(ctx)
@@ -278,6 +294,7 @@ func (m *Manager) Activate(ctx context.Context, name string) error {
 	r.flight = nil
 	if err != nil {
 		r.failures++
+		r.failedActivations++
 		r.backoffUntil = m.backoffDeadline(r)
 		m.setState(r, StateBlocked, fmt.Sprintf("backing off after activation failure: %v", err))
 		f.err = fmt.Errorf("activate resource %q: %w", name, err)
@@ -287,6 +304,8 @@ func (m *Manager) Activate(ctx context.Context, name string) error {
 		now := time.Now()
 		r.readySince = now
 		r.lastUsed = now
+		r.activations++
+		r.lastActivationMs = time.Since(started).Milliseconds()
 		m.setState(r, StateReady, "")
 	}
 	m.mu.Unlock()
@@ -520,6 +539,9 @@ func (m *Manager) evictIdle(ctx context.Context) {
 	m.mu.Unlock()
 	for _, c := range due {
 		log.Printf("[resource] %s: idle beyond %s, evicting", c.name, m.res[c.name].cfg.IdleEvictAfter)
+		m.mu.Lock()
+		m.res[c.name].evictions++
+		m.mu.Unlock()
 		go func(name string) {
 			if err := m.Deactivate(ctx, name); err != nil {
 				log.Printf("[resource] %s: eviction failed: %v", name, err)

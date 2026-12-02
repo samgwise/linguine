@@ -365,9 +365,9 @@ const nodeDetailSource = `{{define "content"}}
 <p class="muted">No managed resources advertised.</p>
 {{- end}}
 {{- if .N.Resources}}
-<table><thead><tr><th>Resource</th><th>State</th><th>Provider</th><th>Models</th><th>Detail</th></tr></thead><tbody>
+<table><thead><tr><th>Resource</th><th>State</th><th>Provider</th><th>Models</th><th>Activations</th><th>Evictions</th><th>Failures</th><th>Last activation</th><th>Detail</th></tr></thead><tbody>
 {{range .N.Resources}}
-<tr><td>{{.Name}}</td><td><span class="status {{.State}}">{{.State}}</span></td><td>{{.Provider | orDash}}</td><td>{{.Models | joinStrings}}</td><td>{{.Detail | orDash}}</td></tr>
+<tr><td>{{.Name}}</td><td><span class="status {{.State}}">{{.State}}</span></td><td>{{.Provider | orDash}}</td><td>{{.Models | joinStrings}}</td><td>{{.Activations}}</td><td>{{.Evictions}}</td><td>{{.Failures}}</td><td>{{if .LastActivationMs}}{{.LastActivationMs}} ms{{else}}—{{end}}</td><td>{{.Detail | orDash}}</td></tr>
 {{- end}}
 </tbody></table>
 {{- end}}</div>

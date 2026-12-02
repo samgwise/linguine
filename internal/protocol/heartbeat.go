@@ -47,6 +47,11 @@ type ResourceEntry struct {
 	Provider string   `json:"provider,omitempty"`
 	Models   []string `json:"models,omitempty"`
 	Detail   string   `json:"detail,omitempty"`
+	// Lifecycle counters since worker start, for the dashboard.
+	Activations      int   `json:"activations,omitempty"`
+	Evictions        int   `json:"evictions,omitempty"`
+	Failures         int   `json:"failures,omitempty"`
+	LastActivationMs int64 `json:"last_activation_ms,omitempty"`
 }
 
 // Heartbeat is the control payload a worker sends to the router to announce

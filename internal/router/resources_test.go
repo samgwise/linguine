@@ -377,6 +377,11 @@ func TestE2EColdActivationAndDedup(t *testing.T) {
 		t.Errorf("activation calls: got %d want 1", got)
 	}
 	waitForResourceState(t, h, "node-whisper", "whisper", "ready")
+	// Lifecycle counters ride the snapshot (and thus the heartbeat and
+	// dashboard): one activation, no evictions, no failures.
+	if snap := mgr.Snapshot(); len(snap) != 1 || snap[0].Activations != 1 || snap[0].Evictions != 0 || snap[0].Failures != 0 {
+		t.Errorf("lifecycle counters after activation: %+v", snap)
+	}
 
 	// Deactivate again, then hammer concurrently: all requests succeed and
 	// exactly one activation runs.

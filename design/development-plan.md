@@ -67,6 +67,32 @@ Turn the skeleton into the product's central thesis: cost-aware hot/cold model s
 
 ---
 
+## Phase 1c — Managed Inference Resources
+
+Built after Phase 1a (endpoint aggregation) and before the Phase 2 intelligence
+work, this phase extends the worker beyond always-running engines: services can
+be dynamically activated, deactivated and reconfigured in response to demand
+and resource availability. The full design lives in the managed-inference-
+resources branch plan; the essentials:
+
+- **Declarative router, extensible worker:** the router sees lifecycle states
+  in heartbeats and routes to demand-activatable capacity; workers decide how
+  to provision locally (`exec` driver over operator-configured commands, or
+  unmanaged).
+- **Separation of concerns:** resources (lifecycle) own engines (endpoints)
+  which claim capabilities (models); `design/schema.dbml` tags catalog rows
+  with the claiming resource and its state.
+- **Safeguards:** activation deduplication, conflict reservations, graceful
+  drain before deactivation, idle eviction with minimum residency, exponential
+  failure backoff, and reconciliation of actual vs expected state on worker
+  restart. Remote requests never influence local command execution.
+
+**Validation:** unit, inproc-mesh e2e and failure-recovery tests cover cold
+activation, concurrent-dispatch dedup, conflict rejection, drain-mid-stream
+protection, bounded activation errors and restart adoption.
+
+---
+
 ## Phase 2 — Routing Intelligence (review Stage 1)
 
 The five gaps the reviewer flagged as turning this from a good router into a serious distributed inference platform.

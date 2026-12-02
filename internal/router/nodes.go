@@ -453,11 +453,15 @@ func resourceViews(entries []protocol.ResourceEntry) []fleet.ResourceView {
 	out := make([]fleet.ResourceView, 0, len(entries))
 	for _, r := range entries {
 		out = append(out, fleet.ResourceView{
-			Name:     r.Name,
-			State:    r.State,
-			Provider: r.Provider,
-			Models:   r.Models,
-			Detail:   r.Detail,
+			Name:             r.Name,
+			State:            r.State,
+			Provider:         r.Provider,
+			Models:           r.Models,
+			Detail:           r.Detail,
+			Activations:      r.Activations,
+			Evictions:        r.Evictions,
+			Failures:         r.Failures,
+			LastActivationMs: r.LastActivationMs,
 		})
 	}
 	return out

@@ -126,10 +126,14 @@ func (r *EngineRegistry) ResourceEntries() []protocol.ResourceEntry {
 	out := make([]protocol.ResourceEntry, 0, len(snap))
 	for _, e := range snap {
 		re := protocol.ResourceEntry{
-			Name:   e.Name,
-			State:  string(e.State),
-			Models: e.Models,
-			Detail: e.Detail,
+			Name:             e.Name,
+			State:            string(e.State),
+			Models:           e.Models,
+			Detail:           e.Detail,
+			Activations:      e.Activations,
+			Evictions:        e.Evictions,
+			Failures:         e.Failures,
+			LastActivationMs: e.LastActivationMs,
 		}
 		for i := range r.engines {
 			eng := &r.engines[i]

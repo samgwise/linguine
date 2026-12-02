@@ -251,6 +251,66 @@ engine's transcription endpoint. Text embeddings ride the shared handler too:
 does decision-model traffic via Ollama's Jev-style `POST /v1/systemone`
 (e.g. a local `tev1` or `nimble`). All of these answer as buffered JSON.
 
+### Managed resources (on-demand services)
+
+Engines listed under `[[engines]]` must be running at all times. To expose a
+service the worker should start and stop on demand, define it under
+`[[resources]]`: the worker advertises its capabilities even while stopped,
+the router dispatches to it when a request needs one of those models, and the
+worker activates the service locally, waits for readiness, then proxies the
+request. Concurrent requests for the same cold resource share one activation.
+
+```toml
+[[resources]]
+name = "whisper"
+driver = "exec"                                      # or "unmanaged" (always running)
+start = ["systemctl", "--user", "start", "whisper-server"]
+stop = ["systemctl", "--user", "stop", "whisper-server"]
+# status = ["systemctl", "--user", "is-active", "whisper-server"]   # optional out-of-band state check
+# ready_url = "http://127.0.0.1:8081/v1/models"      # readiness probe; defaults to the first engine's /v1/models
+startup_timeout = "120s"                             # activation budget
+ready_timeout = "90s"                                # per-request wait for readiness
+shutdown_timeout = "30s"                             # drain-then-stop budget
+idle_evict_after = "30m"                             # evict after this idle; 0 (default) = never
+min_residency = "5m"                                 # anti-thrash: keep fresh activations resident
+backoff_initial = "10s"                              # failure backoff, exponential up to backoff_max
+backoff_max = "5m"
+conflicts_with = ["big-moe"]                         # must not run at the same time as big-moe
+# exclusive = true                                   # conflict with every other resource on this worker
+vram_mb = 8192                                       # declared hardware (advisory, shown to the scheduler)
+gpus = [1]
+
+[[resources.engines]]
+name = "whisper"
+url = "http://127.0.0.1:8081/v1/chat/completions"
+serves = ["whisper-large-v3-turbo"]
+```
+
+Lifecycle notes:
+
+- **Local authority:** the commands are fixed argv arrays from this config,
+  run without a shell. Remote clients can only trigger activation of a
+  configured resource by sending ordinary authenticated requests — the mesh
+  never carries commands.
+- **States:** cold → starting → ready → draining → stopping → cold, with
+  failed/blocked after errors (backoff before retry). Every transition is
+  logged, and the admin dashboard shows each node's resources with state and
+  lifecycle counters.
+- **Safety:** deactivation drains in-flight requests first (bounded by
+  `shutdown_timeout`), so streams are never cut mid-response; conflicting
+  resources are never activated together; a failed activation backs off
+  before retrying. On worker restart, already-running services are adopted
+  as ready rather than restarted.
+- **Endpoint readiness vs model residency:** readiness is endpoint-level.
+  Engines that load models lazily (Ollama) may report a model before its
+  weights are resident; the first request then pays the model-load time
+  inside the engine itself.
+- **Unmanaged resources** (`driver = "unmanaged"`) are always assumed ready
+  and behave exactly like `[[engines]]` entries, but appear as resources in
+  the dashboard and can carry conflict/hardware declarations.
+
+A worker with no `[[resources]]` behaves exactly as before.
+
 ### 6. Call it
 
 ```sh

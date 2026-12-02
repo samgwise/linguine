@@ -15,12 +15,17 @@ type CatalogEntry struct {
 // lifecycle that may or may not be running. State uses the worker's
 // lifecycle vocabulary; Models lists the capabilities the resource claims
 // regardless of state, so the dashboard can show demand-activatable models.
+// The counters are cumulative since the worker started.
 type ResourceView struct {
-	Name     string
-	State    string
-	Provider string
-	Models   []string
-	Detail   string
+	Name             string
+	State            string
+	Provider         string
+	Models           []string
+	Detail           string
+	Activations      int
+	Evictions        int
+	Failures         int
+	LastActivationMs int64
 }
 
 // NodeView is a public, read-only view of a connected worker for the admin
