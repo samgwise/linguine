@@ -33,8 +33,8 @@ Both binaries are self-contained (CGO-free SQLite via `modernc.org/sqlite`).
 ## Deploying from CI (rolling latest)
 
 Every green push to `main` publishes a rolling GitHub release named
-`latest` (linux amd64/arm64 tarballs + sha256). A server can pull the newest
-build anonymously — no token, no API calls:
+`latest` (linux, darwin and windows; amd64/arm64; tarballs + sha256). A
+server can pull the newest build anonymously — no token, no API calls:
 
 ```sh
 curl -fsSL -o linguine.tar.gz \
@@ -45,11 +45,20 @@ sha256sum -c linguine.tar.gz.sha256 && tar -xzf linguine.tar.gz
 ```
 
 Or use the helper script, which fetches, verifies, and stages the binaries
-(restarting the service stays with the server's own stack):
+(restarting the service stays with the server's own stack). The platform is
+os-arch; a bare arch keeps meaning linux:
 
 ```sh
-scripts/pull-latest.sh [amd64|arm64] [target-dir]
+scripts/pull-latest.sh [linux-amd64|linux-arm64|darwin-amd64|darwin-arm64|windows-amd64|windows-arm64] [target-dir]
 ```
+
+The darwin builds let a worker run on a Mac (e.g. Apple silicon running
+whisper.cpp or llama-server directly). They are unsigned; if macOS refuses to
+start a downloaded binary, clear the quarantine attribute once with
+`xattr -d com.apple.quarantine ./linguine-worker`. The windows builds suit a
+worker sitting next to a Windows-side engine such as LM Studio or Ollama;
+managed-resource lifecycle commands are operator-supplied argv, so Windows
+tools (PowerShell, `sc.exe`) work there too.
 
 CI-built binaries report their build so you can always tell what is running:
 `./linguine version` and `./linguine-worker -version` print the short commit

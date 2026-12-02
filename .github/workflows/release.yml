@@ -18,8 +18,22 @@ jobs:
         include:
           - goos: linux
             goarch: amd64
+            ext: ""
           - goos: linux
             goarch: arm64
+            ext: ""
+          - goos: darwin
+            goarch: amd64
+            ext: ""
+          - goos: darwin
+            goarch: arm64
+            ext: ""
+          - goos: windows
+            goarch: amd64
+            ext: .exe
+          - goos: windows
+            goarch: arm64
+            ext: .exe
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-go@v6
@@ -36,12 +50,12 @@ jobs:
           mkdir -p dist
           # Tagged releases report the tag name (./linguine version).
           LDFLAGS="-s -w -X main.version=${GITHUB_REF_NAME}"
-          go build -trimpath -ldflags "$LDFLAGS" -o dist/linguine ./cmd/linguine
-          go build -trimpath -ldflags "$LDFLAGS" -o dist/linguine-worker ./cmd/worker
+          go build -trimpath -ldflags "$LDFLAGS" -o dist/linguine${{ matrix.ext }} ./cmd/linguine
+          go build -trimpath -ldflags "$LDFLAGS" -o dist/linguine-worker${{ matrix.ext }} ./cmd/worker
       - name: Tarball + checksum
         run: |
           cd dist
-          tar -czf linguine-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz linguine linguine-worker
+          tar -czf linguine-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz linguine${{ matrix.ext }} linguine-worker${{ matrix.ext }}
           shasum -a 256 linguine-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz \
             > linguine-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz.sha256
       - uses: actions/upload-artifact@v6

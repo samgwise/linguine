@@ -2,7 +2,12 @@
 # Fetch the newest green build of main from the rolling "latest" GitHub
 # release and stage it locally.
 #
-# Usage: ./pull-latest.sh [amd64|arm64] [target-dir]
+# Usage: ./pull-latest.sh [PLATFORM] [target-dir]
+#
+# PLATFORM is os-arch (linux-amd64, linux-arm64, darwin-amd64,
+# darwin-arm64, windows-amd64, windows-arm64); a bare arch (amd64, arm64)
+# keeps meaning linux, matching the script's original documented
+# interface.
 #
 # This script deliberately does NOT restart or manage any services — picking
 # up a new build (e.g. systemctl restart linguine) is the server's own
@@ -13,15 +18,22 @@
 set -euo pipefail
 
 REPO="samgwise/linguine"
-ARCH="${1:-amd64}"
+PLATFORM="${1:-amd64}"
 TARGET="${2:-.}"
-case "$ARCH" in
-  amd64|arm64) ;;
-  *) echo "error: unsupported arch '$ARCH' (use amd64 or arm64)" >&2; exit 2 ;;
+case "$PLATFORM" in
+  amd64)        OS="linux";  ARCH="amd64" ;;
+  arm64)        OS="linux";  ARCH="arm64" ;;
+  linux-amd64)  OS="linux";  ARCH="amd64" ;;
+  linux-arm64)  OS="linux";  ARCH="arm64" ;;
+  darwin-amd64)  OS="darwin";  ARCH="amd64" ;;
+  darwin-arm64)  OS="darwin";  ARCH="arm64" ;;
+  windows-amd64) OS="windows"; ARCH="amd64" ;;
+  windows-arm64) OS="windows"; ARCH="arm64" ;;
+  *) echo "error: unsupported platform '$PLATFORM' (use linux-amd64, linux-arm64, darwin-amd64, darwin-arm64, windows-amd64, windows-arm64, or a bare amd64/arm64 for linux)" >&2; exit 2 ;;
 esac
 
 BASE="https://github.com/${REPO}/releases/latest/download"
-TARBALL="linguine-linux-${ARCH}.tar.gz"
+TARBALL="linguine-${OS}-${ARCH}.tar.gz"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
@@ -52,6 +64,10 @@ tar -xzf "${STAGE}/${TARBALL}" -C "$TARGET"
 
 echo
 echo "Staged binaries in ${TARGET}:"
-( cd "$TARGET" && echo "  linguine $(./linguine version 2>/dev/null || echo '(version check failed)')" )
+# Windows builds carry an .exe suffix, and the version probe can only run
+# when the staged platform matches this host — either way it is advisory.
+BIN="./linguine"
+[ "$OS" = "windows" ] && BIN="./linguine.exe"
+( cd "$TARGET" && echo "  linguine $($BIN version 2>/dev/null || echo '(version check skipped: not runnable here)')" )
 echo
 echo "Done. Restart the service (systemd unit / deploy stack) to pick up the new build."
