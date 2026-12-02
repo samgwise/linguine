@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -285,6 +286,10 @@ func (h *testHarness) startResourceDaemon(t *testing.T, nodeID string, drv resou
 		Driver:       drv,
 		Models:       []string{"whisper-large-v3-turbo"},
 		ReadyTimeout: 5 * time.Second,
+		// A short backoff so the failure-recovery flow is exercisable in test
+		// time; production defaults live in the config package.
+		BackoffInitial: 25 * time.Millisecond,
+		BackoffMax:     100 * time.Millisecond,
 	}); err != nil {
 		cancel()
 		t.Fatalf("register resource: %v", err)
@@ -455,6 +460,171 @@ func TestE2EActivationFailureBoundedError(t *testing.T) {
 	resp2.Body.Close()
 	if resp2.StatusCode != 200 || !strings.Contains(string(body2), "node-whisper") {
 		t.Errorf("recovery request: got %d %q", resp2.StatusCode, body2)
+	}
+}
+
+// slowStreamStub streams one SSE chunk immediately, pauses, then finishes
+// with [DONE] — an active inference stream a drain must not interrupt.
+func slowStreamStub(t *testing.T, marker string, pause time.Duration) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		_, _ = io.WriteString(w, "data: {\"marker\":\""+marker+"\"}\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(pause):
+		}
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestE2ERestartAdoptsRunningService proves reconciliation: a worker coming
+// up beside an already-running service registers it as ready and serves
+// requests without any activation.
+func TestE2ERestartAdoptsRunningService(t *testing.T) {
+	h := setup(t, 0)
+	drv := &e2eDriver{}
+	drv.mu.Lock()
+	drv.ready = true // the service is already running before the worker starts
+	drv.mu.Unlock()
+	_, fake := h.startResourceDaemon(t, "node-whisper", drv)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ln, err := h.server.Start(ctx)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer h.server.Shutdown()
+	url := "http://" + ln.Addr().String() + "/v1/chat/completions"
+
+	waitForResourceState(t, h, "node-whisper", "whisper", "ready")
+	resp := waitForWorker(t, h, url, `{"model":"whisper-large-v3-turbo","stream":true}`)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !strings.Contains(string(body), "node-whisper") {
+		t.Errorf("adopted-service request: got %d %q", resp.StatusCode, body)
+	}
+	if got := fake.callCount(); got != 0 {
+		t.Errorf("activation calls: got %d want 0 (service was adopted, not activated)", got)
+	}
+}
+
+// TestE2EDrainProtectsActiveStream proves deactivation drains: a resource
+// with a request mid-stream stays draining until the stream completes, and
+// the client receives the full response rather than a truncated one.
+func TestE2EDrainProtectsActiveStream(t *testing.T) {
+	h := setup(t, 0)
+
+	// A slow upstream: one chunk now, [DONE] after a pause.
+	stub := slowStreamStub(t, "node-whisper", 500*time.Millisecond)
+	probe := catalog.NewProbe(stub.URL)
+	manager := resource.NewManager()
+	drv := &e2eDriver{}
+	drv.mu.Lock()
+	drv.ready = true // already running
+	drv.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_ = probe.Refresh(ctx)
+	go probe.Run(ctx)
+	if err := manager.Register(ctx, resource.Config{
+		Name:            "whisper",
+		Driver:          drv,
+		Models:          []string{"whisper-large-v3-turbo"},
+		ReadyTimeout:    5 * time.Second,
+		ShutdownTimeout: 10 * time.Second,
+	}); err != nil {
+		t.Fatalf("register resource: %v", err)
+	}
+	_, token, err := h.enrollments.Create(context.Background(), "node-whisper", 0)
+	if err != nil {
+		t.Fatalf("create enrollment: %v", err)
+	}
+	d, err := worker.NewDaemon(h.nngAddr, "node-whisper", token,
+		worker.NewEngineRegistry(worker.RegisteredEngine{
+			Name:     "whisper",
+			Engine:   engine.NewProxyEngine(stub.URL + "/v1/chat/completions"),
+			Probe:    probe,
+			Serves:   []string{"whisper-large-v3-turbo"},
+			Resource: "whisper",
+		}),
+		worker.WithResourceManager(manager),
+		worker.WithHeartbeatInterval(100*time.Millisecond))
+	if err != nil {
+		t.Fatalf("new daemon: %v", err)
+	}
+	go func() { _ = d.Run(ctx) }()
+	t.Cleanup(func() { cancel(); _ = d.Close() })
+
+	ln, err := h.server.Start(ctx)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer h.server.Shutdown()
+	url := "http://" + ln.Addr().String() + "/v1/chat/completions"
+	waitForResourceState(t, h, "node-whisper", "whisper", "ready")
+
+	// Fire the request; wait until the worker is mid-stream (in-flight).
+	type result struct {
+		status int
+		body   string
+	}
+	streamDone := make(chan result, 1)
+	go func() {
+		req, _ := http.NewRequest("POST", url, strings.NewReader(`{"model":"whisper-large-v3-turbo","stream":true}`))
+		req.Header.Set("Authorization", "Bearer "+h.key)
+		resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+		if err != nil {
+			streamDone <- result{status: -1}
+			return
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		streamDone <- result{status: resp.StatusCode, body: string(b)}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && manager.InFlight("whisper") == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if manager.InFlight("whisper") == 0 {
+		t.Fatal("request never reached the resource")
+	}
+
+	// Deactivate mid-stream: it must block in draining until the stream
+	// finishes, then stop cleanly.
+	deactivated := make(chan error, 1)
+	go func() { deactivated <- manager.Deactivate(context.Background(), "whisper") }()
+	time.Sleep(100 * time.Millisecond)
+	if state, _ := manager.StateOf("whisper"); state != resource.StateDraining {
+		t.Errorf("state during mid-stream deactivation: got %v want draining", state)
+	}
+
+	r := <-streamDone
+	if r.status != 200 || !strings.Contains(r.body, "node-whisper") || !strings.Contains(r.body, "data: [DONE]") {
+		t.Errorf("mid-stream request interrupted by deactivation: got %d %q", r.status, r.body)
+	}
+	select {
+	case err := <-deactivated:
+		if err != nil {
+			t.Errorf("deactivate after drain: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("deactivate did not complete after the stream finished")
+	}
+	if state, _ := manager.StateOf("whisper"); state != resource.StateCold {
+		t.Errorf("state after drained deactivation: got %v want cold", state)
 	}
 }
 

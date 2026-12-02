@@ -112,10 +112,17 @@ func main() {
 			})
 		}
 		if err := manager.Register(ctx, resource.Config{
-			Name:         rc.Name,
-			Driver:       drv,
-			Models:       models,
-			ReadyTimeout: rc.ReadyTimeout.D(),
+			Name:            rc.Name,
+			Driver:          drv,
+			Models:          models,
+			ReadyTimeout:    rc.ReadyTimeout.D(),
+			ShutdownTimeout: rc.ShutdownTimeout.D(),
+			IdleEvictAfter:  rc.IdleEvictAfter.D(),
+			MinResidency:    rc.MinResidency.D(),
+			ConflictsWith:   rc.ConflictsWith,
+			Exclusive:       rc.Exclusive,
+			BackoffInitial:  rc.BackoffInitial.D(),
+			BackoffMax:      rc.BackoffMax.D(),
 		}); err != nil {
 			log.Fatalf("register resource %s: %v", rc.Name, err)
 		}

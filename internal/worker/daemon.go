@@ -322,11 +322,21 @@ func (d *Daemon) handleJob(ctx context.Context, backtrace []byte, env *protocol.
 	// share one activation (the Manager deduplicates transitions), and the
 	// wait is bounded by the resource's per-request ready timeout so a slow
 	// activation surfaces as a clean error frame, not a hang.
+	var releaseResource func()
 	if eng.Resource != "" {
 		if err := d.ensureResourceReady(ctx, eng.Resource); err != nil {
 			d.sendFrame(backtrace, env.ReqID, &protocol.Frame{Type: protocol.FrameTypeError, Payload: []byte(err.Error())})
 			return
 		}
+		// Hold a dispatch slot for the proxying phase so deactivation must
+		// drain past this request rather than kill it mid-stream.
+		release, err := d.resources.Acquire(eng.Resource)
+		if err != nil {
+			d.sendFrame(backtrace, env.ReqID, &protocol.Frame{Type: protocol.FrameTypeError, Payload: []byte(err.Error())})
+			return
+		}
+		releaseResource = release
+		defer releaseResource()
 	}
 	body, err := eng.Engine.Proxy(ctx, path, env.Payload)
 	if err != nil {

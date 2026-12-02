@@ -219,12 +219,14 @@ func TestManagerActivateIdempotentWhenReady(t *testing.T) {
 	}
 }
 
-func TestManagerActivateFailureMarksFailed(t *testing.T) {
+func TestManagerActivateFailureBlocksWithBackoff(t *testing.T) {
 	fail := writeScript(t, "fail", "exit 2")
 	m := NewManager()
 	err := m.Register(context.Background(), Config{
-		Name:   "r",
-		Driver: NewExec(ExecConfig{Start: []string{fail}, StartupTimeout: time.Second}),
+		Name:           "r",
+		Driver:         NewExec(ExecConfig{Start: []string{fail}, StartupTimeout: time.Second}),
+		BackoffInitial: 50 * time.Millisecond,
+		BackoffMax:     200 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("register: %v", err)
@@ -233,15 +235,30 @@ func TestManagerActivateFailureMarksFailed(t *testing.T) {
 	if actErr == nil {
 		t.Fatal("activate: want error, got nil")
 	}
-	state, _ := m.StateOf("r")
-	if state != StateFailed {
-		t.Errorf("state after failed activation: got %v want failed", state)
+	// A failed activation enters the blocked state with the failure detail;
+	// further attempts fast-fail while the backoff window lasts.
+	if state, _ := m.StateOf("r"); state != StateBlocked {
+		t.Errorf("state after failed activation: got %v want blocked", state)
 	}
 	snap := m.Snapshot()
 	if snap[0].Detail == "" || !strings.Contains(snap[0].Detail, "exit status 2") {
 		t.Errorf("failure detail: got %q", snap[0].Detail)
 	}
-	// Recovery: a later successful activation clears the failure.
+	if err := m.Activate(context.Background(), "r"); err == nil || !strings.Contains(err.Error(), "blocked") {
+		t.Errorf("activation during backoff: got %v want a blocked fast-fail", err)
+	}
+
+	// Once the backoff window elapses the resource returns to cold and can
+	// be activated again (lazily on the next Activate, and via the periodic
+	// inspection loop in production).
+	time.Sleep(80 * time.Millisecond)
+	m.mu.Lock()
+	m.expireBackoff(m.res["r"])
+	m.mu.Unlock()
+	if state, _ := m.StateOf("r"); state != StateCold {
+		t.Errorf("state after backoff expiry: got %v want cold", state)
+	}
+	// Recovery: a successful activation clears the failure and the counter.
 	good := writeScript(t, "good", "true")
 	m2 := NewManager()
 	if err := m2.Register(context.Background(), Config{
@@ -255,6 +272,21 @@ func TestManagerActivateFailureMarksFailed(t *testing.T) {
 	}
 	if state, _ := m2.StateOf("r"); state != StateReady {
 		t.Errorf("state after recovery: got %v want ready", state)
+	}
+}
+
+func TestManagerBackoffGrowsExponentially(t *testing.T) {
+	m := NewManager()
+	r := &managed{cfg: Config{Name: "r", BackoffInitial: 10 * time.Second, BackoffMax: 60 * time.Second}}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	wants := []time.Duration{10 * time.Second, 20 * time.Second, 40 * time.Second, 60 * time.Second, 60 * time.Second}
+	for i, want := range wants {
+		r.failures = i + 1
+		window := time.Until(m.backoffDeadline(r))
+		if window < want-2*time.Second || window > want+2*time.Second {
+			t.Errorf("backoff window %d: got %s want ~%s", i+1, window, want)
+		}
 	}
 }
 

@@ -9,6 +9,14 @@ import (
 	"time"
 )
 
+// Defaults for lifecycle policies the operator has not configured, mirroring
+// the config package's defaults so a programmatically built Manager (tests)
+// behaves like a configured one.
+const (
+	defaultBackoffInitial = 10 * time.Second
+	defaultBackoffMax     = 5 * time.Minute
+)
+
 // Config describes one managed resource at registration time.
 type Config struct {
 	// Name uniquely identifies the resource on this worker. It is the name
@@ -24,6 +32,22 @@ type Config struct {
 	// resource to become ready. Zero means no per-request bound beyond the
 	// caller's context.
 	ReadyTimeout time.Duration
+	// ShutdownTimeout bounds the drain-then-stop sequence on deactivation.
+	ShutdownTimeout time.Duration
+	// IdleEvictAfter evicts a ready resource once it has seen no requests
+	// for this long. Zero disables eviction (the default).
+	IdleEvictAfter time.Duration
+	// MinResidency keeps a freshly activated resource resident for at least
+	// this long before idle eviction may take it — anti-thrash policy.
+	MinResidency time.Duration
+	// Conflict policy: ConflictsWith names resources that must not be active
+	// alongside this one; Exclusive conflicts with every other resource.
+	ConflictsWith []string
+	Exclusive     bool
+	// Backoff policy for repeated activation failures: exponential from
+	// BackoffInitial, capped at BackoffMax.
+	BackoffInitial time.Duration
+	BackoffMax     time.Duration
 }
 
 // Entry is a snapshot of one resource's lifecycle state for heartbeat and
@@ -46,6 +70,17 @@ type managed struct {
 	// for this resource. Concurrent callers join it instead of starting a
 	// second one — activation deduplication for cold resources.
 	flight *flight
+	// inflight counts dispatched requests currently proxying through this
+	// resource's engines. Deactivation drains it to zero before stopping.
+	inflight int
+	// lastUsed is the last time a request was acquired or released.
+	lastUsed time.Time
+	// readySince is when the resource most recently became ready.
+	readySince time.Time
+	// failures counts consecutive activation failures for backoff.
+	failures int
+	// backoffUntil is when a blocked resource may be tried again.
+	backoffUntil time.Time
 }
 
 // flight tracks one in-flight lifecycle transition. Waiters block on done
@@ -127,6 +162,18 @@ func (m *Manager) StateOf(name string) (State, bool) {
 	return r.state, true
 }
 
+// InFlight returns the resource's current dispatched-request count, for
+// observability and tests.
+func (m *Manager) InFlight(name string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.res[name]
+	if !ok {
+		return 0
+	}
+	return r.inflight
+}
+
 // ReadyTimeout returns the per-request readiness wait configured for the
 // resource, and whether the resource exists.
 func (m *Manager) ReadyTimeout(name string) (time.Duration, bool) {
@@ -180,8 +227,14 @@ func detailSuffix(detail string) string {
 // Activate brings the named resource to ready, sharing a single activation
 // across concurrent callers: requests arriving while an activation is under
 // way join it rather than starting a second one. It is a no-op when the
-// resource is already ready. A failure marks the resource failed with the
-// error as detail; recovery is a later successful activation or inspection.
+// resource is already ready.
+//
+// The conflict policy is checked atomically under the manager lock: a
+// resource that conflicts with one already active or activating fails fast
+// with a meaningful error (a conflict reaching this point is a scheduling
+// bug and is logged loudly). A failed activation backs off exponentially;
+// while the backoff window lasts the resource is blocked and activation
+// fast-fails.
 func (m *Manager) Activate(ctx context.Context, name string) error {
 	m.mu.Lock()
 	r, ok := m.res[name]
@@ -189,6 +242,7 @@ func (m *Manager) Activate(ctx context.Context, name string) error {
 		m.mu.Unlock()
 		return fmt.Errorf("resource: activate: unknown resource %q", name)
 	}
+	m.expireBackoff(r)
 	if f := r.flight; f != nil {
 		m.mu.Unlock()
 		return m.join(ctx, name, f)
@@ -201,9 +255,15 @@ func (m *Manager) Activate(ctx context.Context, name string) error {
 		m.mu.Unlock()
 		return fmt.Errorf("resource: %s is %s; activation unavailable", name, r.state)
 	case StateBlocked:
+		remaining := time.Until(r.backoffUntil).Round(time.Second)
 		detail := r.detail
 		m.mu.Unlock()
-		return fmt.Errorf("resource: %s is blocked after a failure: %s", name, detail)
+		return fmt.Errorf("resource: %s is blocked after a failure (retry in ~%s): %s", name, remaining, detail)
+	}
+	if clash := m.conflictingActive(r); clash != "" {
+		m.mu.Unlock()
+		log.Printf("[resource] %s: activation refused: conflicts with active resource %q (scheduling bug?)", name, clash)
+		return fmt.Errorf("resource %q conflicts with active resource %q", name, clash)
 	}
 	// Cold or failed: start an activation flight.
 	f := &flight{done: make(chan struct{})}
@@ -217,14 +277,79 @@ func (m *Manager) Activate(ctx context.Context, name string) error {
 	m.mu.Lock()
 	r.flight = nil
 	if err != nil {
-		m.setState(r, StateFailed, err.Error())
+		r.failures++
+		r.backoffUntil = m.backoffDeadline(r)
+		m.setState(r, StateBlocked, fmt.Sprintf("backing off after activation failure: %v", err))
 		f.err = fmt.Errorf("activate resource %q: %w", name, err)
 	} else {
+		r.failures = 0
+		r.backoffUntil = time.Time{}
+		now := time.Now()
+		r.readySince = now
+		r.lastUsed = now
 		m.setState(r, StateReady, "")
 	}
 	m.mu.Unlock()
 	close(f.done)
 	return f.err
+}
+
+// conflictingActive returns the name of a resource this one conflicts with
+// that is currently active or activating. The Manager's mutex must be held.
+func (m *Manager) conflictingActive(r *managed) string {
+	for _, otherName := range m.order {
+		if otherName == r.cfg.Name {
+			continue
+		}
+		other := m.res[otherName]
+		if !mutuallyExclusive(r, other) {
+			continue
+		}
+		switch other.state {
+		case StateReady, StateStarting, StateDraining:
+			return otherName
+		}
+	}
+	return ""
+}
+
+// mutuallyExclusive applies the conflict policy: explicit lists are
+// symmetric, Exclusive conflicts with everything else.
+func mutuallyExclusive(a, b *managed) bool {
+	if a.cfg.Exclusive || b.cfg.Exclusive {
+		return true
+	}
+	return slices.Contains(a.cfg.ConflictsWith, b.cfg.Name) || slices.Contains(b.cfg.ConflictsWith, a.cfg.Name)
+}
+
+// backoffDeadline computes the next retry time after a consecutive failure.
+// The Manager's mutex must be held.
+func (m *Manager) backoffDeadline(r *managed) time.Time {
+	initial, max := r.cfg.BackoffInitial, r.cfg.BackoffMax
+	if initial <= 0 {
+		initial = defaultBackoffInitial
+	}
+	if max <= 0 {
+		max = defaultBackoffMax
+	}
+	window := initial << uint(min(r.failures-1, 16))
+	if window > max || window <= 0 {
+		window = max
+	}
+	return time.Now().Add(window)
+}
+
+// expireBackoff moves a blocked resource whose backoff window has elapsed
+// back to cold so it can be tried (and advertised) again. The Manager's
+// mutex must be held.
+func (m *Manager) expireBackoff(r *managed) {
+	if r.state != StateBlocked {
+		return
+	}
+	if time.Now().Before(r.backoffUntil) {
+		return
+	}
+	m.setState(r, StateCold, "")
 }
 
 // join waits for an in-flight transition and returns its result.
@@ -237,9 +362,13 @@ func (m *Manager) join(ctx context.Context, name string, f *flight) error {
 	}
 }
 
-// Deactivate stops the named resource. It is a no-op when the resource is
-// already cold. Draining (waiting out in-flight requests) arrives with the
-// eviction work; this path serves explicit shutdown.
+// Deactivate stops the named resource, draining first: it waits for the
+// resource's in-flight requests to finish (bounded by the configured
+// shutdown timeout) before running the stop path, so active inference is
+// never interrupted mid-stream. A drain that cannot finish in time aborts
+// the deactivation and leaves the resource ready. It is a no-op when the
+// resource is already cold; a failed deactivation (stop command error) can
+// be retried.
 func (m *Manager) Deactivate(ctx context.Context, name string) error {
 	m.mu.Lock()
 	r, ok := m.res[name]
@@ -255,31 +384,148 @@ func (m *Manager) Deactivate(ctx context.Context, name string) error {
 	case StateCold:
 		m.mu.Unlock()
 		return nil
-	case StateReady:
-		// Fall through to the stop path below.
+	case StateReady, StateFailed:
+		// Fall through to the drain-then-stop path below. From failed, a
+		// deactivation attempt is the recovery path (the service may still
+		// be running after a previous stop failure).
 	default:
 		m.mu.Unlock()
 		return fmt.Errorf("resource: %s is %s; deactivation unavailable", name, r.state)
 	}
 	f := &flight{done: make(chan struct{})}
 	r.flight = f
-	m.setState(r, StateStopping, "")
+	m.setState(r, StateDraining, fmt.Sprintf("%d in-flight", r.inflight))
 	driver := r.cfg.Driver
+	shutdownTimeout := r.cfg.ShutdownTimeout
 	m.mu.Unlock()
 
-	err := driver.Deactivate(ctx)
+	// Drain: wait for in-flight requests to finish, bounded by the shutdown
+	// timeout. Timing out aborts the deactivation rather than killing
+	// active inference.
+	drainCtx := ctx
+	if shutdownTimeout > 0 {
+		var cancel context.CancelFunc
+		drainCtx, cancel = context.WithTimeout(ctx, shutdownTimeout)
+		defer cancel()
+	}
+	drainErr := m.awaitDrain(drainCtx, name)
+	if drainErr == nil {
+		m.mu.Lock()
+		m.setState(r, StateStopping, "")
+		m.mu.Unlock()
+	}
+
+	var stopErr error
+	if drainErr == nil {
+		stopErr = driver.Deactivate(ctx)
+	}
 
 	m.mu.Lock()
 	r.flight = nil
-	if err != nil {
-		m.setState(r, StateFailed, err.Error())
-		f.err = fmt.Errorf("deactivate resource %q: %w", name, err)
-	} else {
+	switch {
+	case drainErr != nil:
+		// Abort: leave the resource ready so traffic can resume.
+		m.setState(r, StateReady, "")
+		f.err = fmt.Errorf("drain resource %q: %w", name, drainErr)
+	case stopErr != nil:
+		m.setState(r, StateFailed, stopErr.Error())
+		f.err = fmt.Errorf("deactivate resource %q: %w", name, stopErr)
+	default:
 		m.setState(r, StateCold, "")
 	}
 	m.mu.Unlock()
 	close(f.done)
 	return f.err
+}
+
+// awaitDrain blocks until the resource's in-flight count reaches zero or
+// ctx is done.
+func (m *Manager) awaitDrain(ctx context.Context, name string) error {
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		m.mu.Lock()
+		r, ok := m.res[name]
+		n := 0
+		if ok {
+			n = r.inflight
+		}
+		m.mu.Unlock()
+		if !ok {
+			return fmt.Errorf("resource vanished during drain")
+		}
+		if n == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%d request(s) still in-flight after shutdown timeout", n)
+		case <-ticker.C:
+		}
+	}
+}
+
+// Acquire takes a dispatch slot on a ready resource, returning a release
+// function the caller must defer. It fails fast when the resource is not
+// accepting requests (draining, stopping, cold, blocked) so dispatches
+// never proxy through a resource that is being wound down.
+func (m *Manager) Acquire(name string) (func(), error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r, ok := m.res[name]
+	if !ok {
+		return nil, fmt.Errorf("resource: acquire: unknown resource %q", name)
+	}
+	if r.state != StateReady {
+		return nil, fmt.Errorf("resource %q is %s; not accepting requests", name, r.state)
+	}
+	r.inflight++
+	r.lastUsed = time.Now()
+	release := func() {
+		m.mu.Lock()
+		r.inflight--
+		r.lastUsed = time.Now()
+		m.mu.Unlock()
+	}
+	return release, nil
+}
+
+// evictIdle deactivates ready resources whose idle and residency policies
+// allow it. Called from the inspection loop; each eviction runs in its own
+// goroutine so one slow drain cannot stall the others.
+func (m *Manager) evictIdle(ctx context.Context) {
+	m.mu.Lock()
+	now := time.Now()
+	type candidate struct {
+		name string
+	}
+	var due []candidate
+	for _, name := range m.order {
+		r := m.res[name]
+		if r.state != StateReady || r.flight != nil || r.inflight > 0 {
+			continue
+		}
+		if r.cfg.IdleEvictAfter <= 0 {
+			continue
+		}
+		idle := now.Sub(r.lastUsed)
+		if idle < r.cfg.IdleEvictAfter {
+			continue
+		}
+		if now.Sub(r.readySince) < r.cfg.MinResidency {
+			continue // anti-thrash: too freshly activated to evict
+		}
+		due = append(due, candidate{name: name})
+	}
+	m.mu.Unlock()
+	for _, c := range due {
+		log.Printf("[resource] %s: idle beyond %s, evicting", c.name, m.res[c.name].cfg.IdleEvictAfter)
+		go func(name string) {
+			if err := m.Deactivate(ctx, name); err != nil {
+				log.Printf("[resource] %s: eviction failed: %v", name, err)
+			}
+		}(c.name)
+	}
 }
 
 // Reconcile adopts the resource's actual state as reported by its driver,
@@ -337,10 +583,20 @@ func (m *Manager) ReconcileAll(ctx context.Context) {
 	}
 }
 
-// Run inspects every resource on a ticker until ctx is cancelled. It is
-// non-blocking; the first inspection happens immediately.
+// Run inspects every resource and expires elapsed backoffs on a ticker
+// until ctx is cancelled. It is non-blocking; the first pass happens
+// immediately. The same tick drives idle eviction.
 func (m *Manager) Run(ctx context.Context, interval time.Duration) {
-	m.ReconcileAll(ctx)
+	pass := func() {
+		m.ReconcileAll(ctx)
+		m.mu.Lock()
+		for _, name := range m.order {
+			m.expireBackoff(m.res[name])
+		}
+		m.mu.Unlock()
+		m.evictIdle(ctx)
+	}
+	pass()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -348,7 +604,7 @@ func (m *Manager) Run(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			m.ReconcileAll(ctx)
+			pass()
 		}
 	}
 }
