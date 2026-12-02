@@ -45,12 +45,9 @@ func newTestServer(t *testing.T) (*Server, *sql.DB, string) {
 	}
 	keys := auth.NewAPIKeyRepo(db)
 	raw := auth.GenerateAPIKey()
-	ak, err := keys.Create(context.Background(), "admin-key", raw)
+	ak, err := keys.Create(context.Background(), "admin-key", raw, "admin")
 	if err != nil {
 		t.Fatalf("create admin key: %v", err)
-	}
-	if _, err := db.Exec(`UPDATE api_keys SET role = 'admin' WHERE id = ?`, ak.ID); err != nil {
-		t.Fatalf("set admin role: %v", err)
 	}
 	auditRepo := audit.NewRepo(db, 64)
 	t.Cleanup(func() { _ = auditRepo.Close() })
@@ -83,7 +80,7 @@ func TestLoginRejectsNonAdminKey(t *testing.T) {
 	// Create a client-role key and try to log in with it.
 	keys := auth.NewAPIKeyRepo(db)
 	raw := auth.GenerateAPIKey()
-	if _, err := keys.Create(context.Background(), "client-key", raw); err != nil {
+	if _, err := keys.Create(context.Background(), "client-key", raw, "client"); err != nil {
 		t.Fatalf("create client key: %v", err)
 	}
 	req := httptest.NewRequest("POST", "/admin/login", strings.NewReader("password="+raw))
@@ -102,12 +99,8 @@ func TestLoginAcceptsAdminKeyAndSetsCookie(t *testing.T) {
 	srv, db, _ := newTestServer(t)
 	keys := auth.NewAPIKeyRepo(db)
 	raw := auth.GenerateAPIKey()
-	ak, err := keys.Create(context.Background(), "k", raw)
-	if err != nil {
+	if _, err := keys.Create(context.Background(), "k", raw, "admin"); err != nil {
 		t.Fatalf("create key: %v", err)
-	}
-	if _, err := db.Exec(`UPDATE api_keys SET role = 'admin' WHERE id = ?`, ak.ID); err != nil {
-		t.Fatalf("set admin role: %v", err)
 	}
 	req := httptest.NewRequest("POST", "/admin/login", strings.NewReader("password="+raw))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -421,7 +414,7 @@ func TestKeysRevokeFlow(t *testing.T) {
 	cookie := srv.issueSessionCookie(adminKeyID)
 	keys := auth.NewAPIKeyRepo(db)
 	raw := auth.GenerateAPIKey()
-	victim, err := keys.Create(context.Background(), "victim", raw)
+	victim, err := keys.Create(context.Background(), "victim", raw, "client")
 	if err != nil {
 		t.Fatalf("create victim: %v", err)
 	}

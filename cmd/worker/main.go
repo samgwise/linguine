@@ -151,10 +151,9 @@ func main() {
 	}
 	defer d.Close()
 
+	runErr := make(chan error, 1)
 	go func() {
-		if err := d.Run(ctx); err != nil {
-			log.Printf("[linguine] daemon: %v", err)
-		}
+		runErr <- d.Run(ctx)
 	}()
 	// Registration (not merely a dial) is what "connected" means; the
 	// daemon logs "registered with router" once the first heartbeat ack
@@ -165,8 +164,17 @@ func main() {
 	}
 	log.Printf("[linguine] worker %s (version %s) starting, dialling router %s, proxying to %s", cfg.NodeID, version, cfg.Router.NNGAddr, strings.Join(targets, ", "))
 
-	<-ctx.Done()
-	log.Printf("[linguine] worker shutting down...")
+	select {
+	case <-ctx.Done():
+		log.Printf("[linguine] worker shutting down...")
+	case err := <-runErr:
+		// A daemon that could not dial (bad address, router down at boot,
+		// socket failure) must fail loudly: a worker process that stays up
+		// doing nothing would otherwise look healthy to its supervisor.
+		if !worker.IsCleanRunError(err) {
+			log.Fatalf("[linguine] worker daemon failed: %v", err)
+		}
+	}
 }
 
 // meshServerName extracts the hostname from a ws:// or wss:// mesh address

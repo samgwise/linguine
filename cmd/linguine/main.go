@@ -74,10 +74,11 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "usage: linguine [--config FILE] <command> [flags]")
 	fmt.Fprintln(os.Stderr, "commands:")
 	fmt.Fprintln(os.Stderr, "  serve                          run the central router (default)")
-	fmt.Fprintln(os.Stderr, "  admin create-key                create an ingress API key")
-	fmt.Fprintln(os.Stderr, "  admin create-enrollment-token    create a worker enrollment token")
-	fmt.Fprintln(os.Stderr, "  admin revoke-key                 revoke an API key by id")
-	fmt.Fprintln(os.Stderr, "  version                         print the build version")
+	fmt.Fprintln(os.Stderr, "  admin create-key               create an ingress API key")
+	fmt.Fprintln(os.Stderr, "  admin create-enrollment-token  create a worker enrollment token")
+	fmt.Fprintln(os.Stderr, "  admin revoke-key               revoke an API key by id")
+	fmt.Fprintln(os.Stderr, "  admin revoke-enrollment-token  revoke a worker enrollment token by id")
+	fmt.Fprintln(os.Stderr, "  version                        print the build version")
 }
 
 func exitOnErr(err error) {
@@ -155,6 +156,7 @@ func serve(configPath string) error {
 		Claims:        srv.ClaimsSnapshot,
 		Listen:        cfg.Admin.Listen,
 		SessionSecret: secret,
+		TrustProxy:    cfg.Admin.TrustProxy,
 	})
 	adminLn, err := adminSrv.Start()
 	if err != nil {
@@ -169,7 +171,7 @@ func serve(configPath string) error {
 
 func admin(configPath string, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("admin requires a subcommand: create-key | create-enrollment-token | revoke-key")
+		return fmt.Errorf("admin requires a subcommand: create-key | create-enrollment-token | revoke-key | revoke-enrollment-token")
 	}
 	switch args[0] {
 	case "create-key":
@@ -178,6 +180,8 @@ func admin(configPath string, args []string) error {
 		return adminCreateEnrollment(configPath, args[1:])
 	case "revoke-key":
 		return adminRevokeKey(configPath, args[1:])
+	case "revoke-enrollment-token":
+		return adminRevokeEnrollment(configPath, args[1:])
 	default:
 		return fmt.Errorf("unknown admin command %q", args[0])
 	}
@@ -210,16 +214,13 @@ func adminCreateKey(configPath string, args []string) error {
 	defer st.Close()
 
 	raw := auth.GenerateAPIKey()
-	ak, err := auth.NewAPIKeyRepo(st.DB()).Create(ctx, *name, raw)
+	// The role is part of the INSERT: a crash can never leave an admin-key
+	// request behind as a silently weaker client key.
+	ak, err := auth.NewAPIKeyRepo(st.DB()).Create(ctx, *name, raw, *role)
 	if err != nil {
 		return fmt.Errorf("create api key: %w", err)
 	}
-	if *role == "admin" {
-		if _, err := st.DB().Exec(`UPDATE api_keys SET role = 'admin' WHERE id = ?`, ak.ID); err != nil {
-			return fmt.Errorf("set admin role: %w", err)
-		}
-	}
-	fmt.Printf("API key (shown once — store it securely):\n  %s\nid:    %s\nname:  %s\nrole:  %s\n", raw, ak.ID, ak.Name, *role)
+	fmt.Printf("API key (shown once — store it securely):\n  %s\nid:    %s\nname:  %s\nrole:  %s\n", raw, ak.ID, ak.Name, ak.Role)
 	return nil
 }
 
@@ -280,6 +281,34 @@ func adminRevokeKey(configPath string, args []string) error {
 		return err
 	}
 	fmt.Printf("API key %s revoked. Existing /v1 calls with it now fail; admin sessions die on next dashboard request.\n", *id)
+	return nil
+}
+
+func adminRevokeEnrollment(configPath string, args []string) error {
+	fs := flag.NewFlagSet("admin revoke-enrollment-token", flag.ExitOnError)
+	id := fs.String("id", "", "id of the enrollment token to revoke (from create-enrollment-token output)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *id == "" {
+		return fmt.Errorf("--id is required")
+	}
+	cfg, err := config.LoadRouter(configPath)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	st, err := store.Open(ctx, cfg.DB.Path)
+	if err != nil {
+		return fmt.Errorf("open store: %w", err)
+	}
+	defer st.Close()
+
+	// Revocation is a store-only operation, so the repo needs no signer.
+	if err := auth.NewEnrollmentRepo(st.DB(), nil).Revoke(ctx, *id); err != nil {
+		return err
+	}
+	fmt.Printf("Enrollment token %s revoked. A connected worker is dropped on its next heartbeat.\n", *id)
 	return nil
 }
 

@@ -43,6 +43,13 @@ type testHarness struct {
 
 func setup(t *testing.T, staleAfter time.Duration) *testHarness {
 	t.Helper()
+	return setupWithOptions(t, staleAfter, nil)
+}
+
+// setupWithOptions builds the standard harness and lets a test adjust the
+// router's Deps (stream watchdog, body limit) before the server is built.
+func setupWithOptions(t *testing.T, staleAfter time.Duration, configure func(*Deps)) *testHarness {
+	t.Helper()
 	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "router-test.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -63,7 +70,7 @@ func setup(t *testing.T, staleAfter time.Duration) *testHarness {
 		t.Fatalf("listen: %v", err)
 	}
 
-	srv := New(Deps{
+	deps := Deps{
 		NNG:         nng,
 		Signer:      signer,
 		Keys:        keys,
@@ -73,10 +80,14 @@ func setup(t *testing.T, staleAfter time.Duration) *testHarness {
 		HTTPListen:  "127.0.0.1:0",
 		TLS:         config.TLSFiles{},
 		StaleAfter:  staleAfter,
-	})
+	}
+	if configure != nil {
+		configure(&deps)
+	}
+	srv := New(deps)
 
 	raw := auth.GenerateAPIKey()
-	if _, err := keys.Create(context.Background(), "test-key", raw); err != nil {
+	if _, err := keys.Create(context.Background(), "test-key", raw, "client"); err != nil {
 		t.Fatalf("create api key: %v", err)
 	}
 	return &testHarness{

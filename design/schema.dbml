@@ -51,7 +51,7 @@ Table nodes {
   id             text [pk, not null, note: 'Assigned node identifier (e.g. "node-gpu-melbourne")']
   token_id       text [not null, ref: > node_enrollment_tokens.id, note: 'Enrollment token used during handshake']
   status         text [not null, default: `'offline'`', note: 'Enum: online, offline']
-  remote_addr    text [note: 'Outbound address seen by the router']
+  remote_addr    text [note: 'Reserved; the mesh does not currently expose the peer address to the registry, so this column is not populated']
   active_model    text [note: 'Last-known loaded model, refreshed on heartbeat']
   last_heartbeat datetime [note: 'Timestamp of the last received heartbeat']
   created_at     datetime [not null, default: `CURRENT_TIMESTAMP`]

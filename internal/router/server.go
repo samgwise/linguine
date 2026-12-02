@@ -31,6 +31,14 @@ import (
 const (
 	sessionBufferSize = 256
 	nodeStaleAfter    = 15 * time.Second
+	// defaultBodyLimit is the ingress request-body cap when the config does
+	// not set one: headroom over OpenAI's 25 MB audio-upload limit.
+	defaultBodyLimit = 32 * 1024 * 1024
+	// defaultStreamIdleTimeout bounds how long a proxied response may go
+	// without a mesh frame before the router fails it and aborts the
+	// worker-side dispatch. An inactivity bound, not a total-duration cap:
+	// every arriving frame re-arms it.
+	defaultStreamIdleTimeout = 2 * time.Minute
 )
 
 // Deps holds the router's external dependencies.
@@ -44,6 +52,11 @@ type Deps struct {
 	HTTPListen  string
 	TLS         config.TLSFiles
 	StaleAfter  time.Duration // 0 uses the default (nodeStaleAfter)
+	// BodyLimit caps ingress request bodies in bytes; 0 uses the default.
+	BodyLimit int
+	// StreamIdleTimeout fails a proxied response that has gone silent; 0
+	// uses the default (defaultStreamIdleTimeout).
+	StreamIdleTimeout time.Duration
 }
 
 // Server is the central control plane: a Fiber OpenAI-compatible ingress
@@ -62,26 +75,49 @@ type Server struct {
 	httpListen  string
 	tls         config.TLSFiles
 	ln          net.Listener
+	// streamIdleTimeout bounds a proxied response's frame silence.
+	streamIdleTimeout time.Duration
+	// heartbeatQueue decouples heartbeat handling (SQLite persistence) from
+	// the shared mesh receive loop, so a slow write cannot stall token
+	// delivery to every active stream.
+	heartbeatQueue chan heartbeatMsg
+}
+
+// heartbeatMsg is a queued worker heartbeat awaiting verification and
+// persistence.
+type heartbeatMsg struct {
+	pipe mesh.PipeID
+	env  *protocol.Envelope
 }
 
 // New constructs a router from its dependencies.
 func New(deps Deps) *Server {
-	app := fiber.New()
 	stale := deps.StaleAfter
 	if stale == 0 {
 		stale = nodeStaleAfter
 	}
+	idle := deps.StreamIdleTimeout
+	if idle == 0 {
+		idle = defaultStreamIdleTimeout
+	}
+	bodyLimit := deps.BodyLimit
+	if bodyLimit == 0 {
+		bodyLimit = defaultBodyLimit
+	}
+	app := fiber.New(fiber.Config{BodyLimit: bodyLimit})
 	s := &Server{
-		nng:         deps.NNG,
-		signer:      deps.Signer,
-		keys:        deps.Keys,
-		enrollments: deps.Enrollments,
-		audit:       deps.Audit,
-		db:          deps.DB,
-		nodes:       newNodeRegistry(stale, deps.DB),
-		app:         app,
-		httpListen:  deps.HTTPListen,
-		tls:         deps.TLS,
+		nng:               deps.NNG,
+		signer:            deps.Signer,
+		keys:              deps.Keys,
+		enrollments:       deps.Enrollments,
+		audit:             deps.Audit,
+		db:                deps.DB,
+		nodes:             newNodeRegistry(stale, deps.DB),
+		app:               app,
+		httpListen:        deps.HTTPListen,
+		tls:               deps.TLS,
+		streamIdleTimeout: idle,
+		heartbeatQueue:    make(chan heartbeatMsg, 128),
 	}
 	s.registerRoutes()
 	return s
@@ -103,10 +139,13 @@ func (s *Server) registerRoutes() {
 	s.app.Post(protocol.IngressSystemOne, s.handleIngress(protocol.IngressSystemOne))
 }
 
-// Start runs the NNG receive loop and HTTP server on a new listener, returning
-// the listener so the caller can dial it. It is non-blocking.
+// Start runs the NNG receive loop, the heartbeat consumer, the offline
+// sweeper and the HTTP server on a new listener, returning the listener so
+// the caller can dial it. It is non-blocking.
 func (s *Server) Start(ctx context.Context) (net.Listener, error) {
 	go s.recvLoop(ctx)
+	go s.heartbeatLoop(ctx)
+	go s.offlineSweeper(ctx)
 	ln, err := net.Listen("tcp", s.httpListen)
 	if err != nil {
 		return nil, fmt.Errorf("router: listen: %w", err)
@@ -172,7 +211,15 @@ func (s *Server) handleMeshMessage(msg *mangos.Message) {
 		return
 	}
 	if env.ReqID == protocol.HeartbeatReqID {
-		s.handleHeartbeat(pipe, env)
+		// Heartbeats do their verification and SQLite persistence off the
+		// shared receive loop: a slow write must never stall frame delivery
+		// to active streams. Arrival order is preserved (single consumer);
+		// a full queue drops the heartbeat — the next one supersedes it.
+		select {
+		case s.heartbeatQueue <- heartbeatMsg{pipe: pipe, env: env}:
+		default:
+			log.Printf("[router] heartbeat queue full; dropped heartbeat from pipe %d", pipe)
+		}
 		return
 	}
 	f, err := protocol.DecodeFrame(env.Payload)
@@ -189,6 +236,82 @@ func (s *Server) handleMeshMessage(msg *mangos.Message) {
 			// later-phase concern. Avoid blocking the shared recv loop.
 			log.Printf("[router] drop frame for %s (session backpressure)", env.ReqID)
 		}
+	}
+}
+
+// heartbeatLoop consumes queued heartbeats in arrival order, one at a time,
+// so heartbeat state applies last-write-wins without reordering.
+func (s *Server) heartbeatLoop(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case hb := <-s.heartbeatQueue:
+			s.handleHeartbeat(hb.pipe, hb.env)
+		}
+	}
+}
+
+// offlineSweeper flips the persisted status of stale nodes to 'offline' so
+// the database reflects what the dashboard's in-memory staleness already
+// shows; the next heartbeat flips the row back to 'online'.
+func (s *Server) offlineSweeper(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			for _, id := range s.nodes.staleIDs() {
+				if _, err := s.db.Exec(`UPDATE nodes SET status = 'offline' WHERE id = ? AND status != 'offline'`, id); err != nil {
+					log.Printf("[router] mark node %s offline: %v", id, err)
+				}
+			}
+		}
+	}
+}
+
+// nextFrame receives the next frame from ch, bounding the inactivity wait by
+// s.streamIdleTimeout. timedOut reports that no frame arrived within the
+// budget: the caller should fail the request cleanly instead of blocking on
+// a dead worker. The timer is re-armed after each frame; a value that races
+// a just-fired timer is preferred over the timeout.
+func (s *Server) nextFrame(idle *time.Timer, ch chan *protocol.Frame) (f *protocol.Frame, timedOut bool) {
+	select {
+	case f = <-ch:
+		if !idle.Stop() {
+			select {
+			case <-idle.C:
+			default:
+			}
+		}
+		idle.Reset(s.streamIdleTimeout)
+		return f, false
+	case <-idle.C:
+		// A frame may have raced the firing timer; prefer it over a spurious
+		// timeout at the exact boundary.
+		select {
+		case f = <-ch:
+			idle.Reset(s.streamIdleTimeout)
+			return f, false
+		default:
+			return nil, true
+		}
+	}
+}
+
+// abortDispatch best-effort notifies the worker that a dispatch's client is
+// gone (disconnect or watchdog timeout) so it can stop proxying the upstream
+// response. Delivery is advisory: losing the frame only wastes the worker's
+// remaining upstream tokens, it cannot corrupt other requests.
+func (s *Server) abortDispatch(node *nodeEntry, reqID, why string) {
+	if node == nil {
+		return
+	}
+	env := &protocol.Envelope{ReqID: protocol.AbortReqID, Payload: []byte(reqID)}
+	if err := s.nng.SendTo(node.pipe, env.Encode()); err != nil {
+		log.Printf("[router] abort %s (%s) to node %s: %v", reqID, why, node.id, err)
 	}
 }
 
@@ -299,9 +422,9 @@ func (s *Server) handleIngress(path string) func(fiber.Ctx) error {
 			streamed:    isStream(body),
 		}
 		if ac.streamed {
-			return s.streamResponse(c, reqID, ch, ac)
+			return s.streamResponse(c, reqID, node, ch, ac)
 		}
-		return s.bufferedResponse(c, reqID, ch, ac)
+		return s.bufferedResponse(c, reqID, node, ch, ac)
 	}
 }
 
@@ -313,20 +436,35 @@ func (s *Server) authenticate(c fiber.Ctx) (*auth.APIKey, error) {
 	return s.keys.Verify(c.Context(), token)
 }
 
-func (s *Server) streamResponse(c fiber.Ctx, reqID string, ch chan *protocol.Frame, ac auditContext) error {
+func (s *Server) streamResponse(c fiber.Ctx, reqID string, node *nodeEntry, ch chan *protocol.Frame, ac auditContext) error {
 	c.Set(fiber.HeaderContentType, fiber.MIMETextEventStream)
 	c.Set(fiber.HeaderCacheControl, "no-cache")
 	c.Set(fiber.HeaderConnection, "keep-alive")
 	c.Abandon() // keep the ctx alive for the async stream writer
 	return c.SendStreamWriter(func(w *bufio.Writer) {
 		defer s.sessions.Delete(reqID)
-		for f := range ch {
+		idle := time.NewTimer(s.streamIdleTimeout)
+		defer idle.Stop()
+		for {
+			f, timedOut := s.nextFrame(idle, ch)
+			if timedOut {
+				// The worker went silent mid-stream. Fail the request cleanly
+				// rather than holding the goroutine, session and client
+				// connection forever, and tell the worker to stop generating.
+				fmt.Fprintf(w, "data: {\"error\":{\"message\":\"upstream idle timeout\"}}\n\n")
+				_ = w.Flush()
+				s.recordAudit(ac, fiber.StatusGatewayTimeout)
+				s.abortDispatch(node, reqID, "upstream idle timeout")
+				return
+			}
 			switch f.Type {
 			case protocol.FrameTypeChunk:
 				_, _ = w.Write(f.Payload)
 				if err := w.Flush(); err != nil {
-					// Client disconnected mid-stream; record the audit as 502 and stop.
+					// Client disconnected mid-stream; record the audit as 502,
+					// stop, and let the worker cancel the upstream request.
 					s.recordAudit(ac, fiber.StatusBadGateway)
+					s.abortDispatch(node, reqID, "client disconnected")
 					return
 				}
 			case protocol.FrameTypeEOF:
@@ -339,14 +477,21 @@ func (s *Server) streamResponse(c fiber.Ctx, reqID string, ch chan *protocol.Fra
 				return
 			}
 		}
-		s.recordAudit(ac, fiber.StatusBadGateway) // upstream stream closed without EOF
 	})
 }
 
-func (s *Server) bufferedResponse(c fiber.Ctx, reqID string, ch chan *protocol.Frame, ac auditContext) error {
+func (s *Server) bufferedResponse(c fiber.Ctx, reqID string, node *nodeEntry, ch chan *protocol.Frame, ac auditContext) error {
 	defer s.sessions.Delete(reqID)
 	var buf bytes.Buffer
-	for f := range ch {
+	idle := time.NewTimer(s.streamIdleTimeout)
+	defer idle.Stop()
+	for {
+		f, timedOut := s.nextFrame(idle, ch)
+		if timedOut {
+			s.recordAudit(ac, fiber.StatusGatewayTimeout)
+			s.abortDispatch(node, reqID, "upstream idle timeout")
+			return c.Status(fiber.StatusGatewayTimeout).JSON(fiber.Map{"error": fiber.Map{"message": "upstream idle timeout"}})
+		}
 		switch f.Type {
 		case protocol.FrameTypeChunk:
 			buf.Write(f.Payload)
@@ -359,8 +504,6 @@ func (s *Server) bufferedResponse(c fiber.Ctx, reqID string, ch chan *protocol.F
 			return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": fiber.Map{"message": string(f.Payload)}})
 		}
 	}
-	s.recordAudit(ac, fiber.StatusBadGateway)
-	return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": fiber.Map{"message": "upstream stream closed"}})
 }
 
 func extractBearer(authz string) string {

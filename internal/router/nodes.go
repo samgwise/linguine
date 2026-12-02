@@ -304,6 +304,21 @@ func (r *nodeRegistry) syncCatalog(e *nodeEntry) {
 	r.mu.Unlock()
 }
 
+// staleIDs returns the ids of nodes whose last heartbeat is older than the
+// staleness window, for the offline sweeper's persisted-status pass.
+func (r *nodeRegistry) staleIDs() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := time.Now()
+	var out []string
+	for _, id := range r.order {
+		if now.Sub(r.byID[id].lastSeen) > r.staleAfter {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // selectLeastConnections returns the non-stale node with the smallest
 // active_requests, tie-broken by insertion order. Returns false if no node is
 // online. This is the direct stepping stone to the §3 cost-aware scorer

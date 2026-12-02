@@ -53,6 +53,10 @@ type Daemon struct {
 	resources         *resource.Manager // managed resources; nil = none configured
 
 	mu sync.Mutex
+	// jobs tracks in-flight dispatches by reqID so a router abort frame can
+	// cancel the matching upstream request (a client disconnecting or a
+	// watchdog timeout must not keep the engine generating).
+	jobs map[string]context.CancelFunc
 	// state is the worker's view of its own connection (ConnState*).
 	state string
 	// lastAck is the time of the most recent ack of any kind (accept or
@@ -132,6 +136,7 @@ func NewDaemon(routerAddr, nodeID, enrollmentToken string, engines *EngineRegist
 		enrollmentToken:   enrollmentToken,
 		heartbeatInterval: DefaultHeartbeatInterval,
 		state:             protocol.ConnStateConnecting,
+		jobs:              make(map[string]context.CancelFunc),
 	}
 	for _, o := range opts {
 		o(d)
@@ -178,6 +183,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case protocol.HeartbeatReqID:
 			// Heartbeats flow worker→router only; ignore a stray echo rather
 			// than proxying it into the engine.
+		case protocol.AbortReqID:
+			d.handleAbort(env.Payload)
 		default:
 			go d.handleJob(ctx, backtrace, env)
 		}
@@ -186,6 +193,29 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 // Close releases the mesh socket.
 func (d *Daemon) Close() error { return d.mesh.Close() }
+
+// IsCleanRunError reports whether a Run error means the daemon shut down on
+// request (as opposed to failing to come up). Callers exit non-zero for any
+// other error so a supervisor can restart a daemon that could not dial.
+func IsCleanRunError(err error) bool {
+	return err == nil || errors.Is(err, context.Canceled)
+}
+
+// handleAbort cancels the in-flight job named by an abort frame's payload.
+// Unknown reqIDs are ignored: the job may have already finished, or the
+// abort may have raced its completion — either way there is nothing to do.
+func (d *Daemon) handleAbort(reqID []byte) {
+	d.mu.Lock()
+	cancel, ok := d.jobs[string(reqID)]
+	if ok {
+		delete(d.jobs, string(reqID))
+	}
+	d.mu.Unlock()
+	if ok {
+		log.Printf("[worker] aborting request %s (router reports the client gone)", reqID)
+		cancel()
+	}
+}
 
 // heartbeatLoop sends an immediate heartbeat on connect, then ticks at
 // registrationTick until the router has acknowledged (fast convergence),
@@ -304,6 +334,19 @@ func (d *Daemon) handleAck(payload []byte) {
 }
 
 func (d *Daemon) handleJob(ctx context.Context, backtrace []byte, env *protocol.Envelope) {
+	// Register a cancellable per-job context so an abort frame can stop the
+	// upstream request; unregister and cancel on every exit path.
+	jobCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	d.mu.Lock()
+	d.jobs[env.ReqID] = cancel
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		delete(d.jobs, env.ReqID)
+		d.mu.Unlock()
+	}()
+	ctx = jobCtx
 	d.activeRequests.Add(1)
 	defer d.activeRequests.Add(-1)
 	// An empty path means the default chat-completions ingress (e.g. a

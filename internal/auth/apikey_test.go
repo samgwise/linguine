@@ -67,7 +67,7 @@ func TestVerifyAPIKeyMalformed(t *testing.T) {
 func TestAPIKeyRepoRoundTrip(t *testing.T) {
 	repo := NewAPIKeyRepo(newAuthTestDB(t))
 	raw := GenerateAPIKey()
-	ak, err := repo.Create(context.Background(), "test-key", raw)
+	ak, err := repo.Create(context.Background(), "test-key", raw, "client")
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -94,7 +94,7 @@ func TestAPIKeyRepoRevoked(t *testing.T) {
 	db := newAuthTestDB(t)
 	repo := NewAPIKeyRepo(db)
 	raw := GenerateAPIKey()
-	ak, _ := repo.Create(context.Background(), "k", raw)
+	ak, _ := repo.Create(context.Background(), "k", raw, "client")
 	if _, err := db.Exec(`UPDATE api_keys SET status = 'revoked' WHERE id = ?`, ak.ID); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestAPIKeyRepoRevoked(t *testing.T) {
 func TestAPIKeyRepoRevoke(t *testing.T) {
 	repo := NewAPIKeyRepo(newAuthTestDB(t))
 	raw := GenerateAPIKey()
-	ak, err := repo.Create(context.Background(), "k", raw)
+	ak, err := repo.Create(context.Background(), "k", raw, "client")
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
@@ -124,11 +124,11 @@ func TestAPIKeyRepoRevoke(t *testing.T) {
 func TestAPIKeyRepoListNewestFirst(t *testing.T) {
 	repo := NewAPIKeyRepo(newAuthTestDB(t))
 	ctx := context.Background()
-	a, err := repo.Create(ctx, "first", GenerateAPIKey())
+	a, err := repo.Create(ctx, "first", GenerateAPIKey(), "client")
 	if err != nil {
 		t.Fatalf("create first: %v", err)
 	}
-	b, err := repo.Create(ctx, "second", GenerateAPIKey())
+	b, err := repo.Create(ctx, "second", GenerateAPIKey(), "client")
 	if err != nil {
 		t.Fatalf("create second: %v", err)
 	}
@@ -165,7 +165,7 @@ func TestAPIKeyRepoExpired(t *testing.T) {
 	db := newAuthTestDB(t)
 	repo := NewAPIKeyRepo(db)
 	raw := GenerateAPIKey()
-	ak, _ := repo.Create(context.Background(), "k", raw)
+	ak, _ := repo.Create(context.Background(), "k", raw, "client")
 	if _, err := db.Exec(`UPDATE api_keys SET expires_at = ? WHERE id = ?`,
 		time.Now().Add(-time.Hour).UTC(), ak.ID); err != nil {
 		t.Fatalf("expire: %v", err)

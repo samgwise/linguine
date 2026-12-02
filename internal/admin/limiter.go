@@ -31,12 +31,19 @@ func newLoginLimiter(limit int, window time.Duration) *loginLimiter {
 // Allow reports whether a request from ip is within the window's limit,
 // consuming a slot either way. A request past the limit is refused but still
 // counts toward the window so a burst of attempts does not reset the clock.
+// Expired buckets are dropped as we go so the map cannot grow unboundedly
+// under a spread of client addresses.
 func (l *loginLimiter) Allow(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
+	for held, b := range l.hits {
+		if now.After(b.resetAt) {
+			delete(l.hits, held)
+		}
+	}
 	b, ok := l.hits[ip]
-	if !ok || now.After(b.resetAt) {
+	if !ok {
 		b = &ipBucket{count: 0, resetAt: now.Add(l.window)}
 		l.hits[ip] = b
 	}

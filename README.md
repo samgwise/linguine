@@ -130,6 +130,8 @@ end-to-end before deploying across machines.
 ```toml
 [http]
 listen = "0.0.0.0:8443"   # public /v1 ingress
+body_limit = 33554432             # request body cap in bytes (default 32 MiB)
+stream_idle_timeout = "2m"        # give up on a silent proxied response (default 2m)
 
 [db]
 path = "linguine.db"
@@ -150,7 +152,13 @@ listen = "ws://127.0.0.1:9000/mesh"   # loopback; front /mesh with a TLS reverse
 [admin]
 listen = "127.0.0.1:8444"            # localhost-only; reverse proxy fronts this
 session_secret_path = "linguine-admin.key"
+trust_proxy = false                  # true when behind a local reverse proxy
 ```
+
+When the dashboard sits behind a reverse proxy, set `admin.trust_proxy = true`
+so login throttling and the admin audit log see real client addresses
+(X-Forwarded-For from loopback connections) instead of the proxy's own IP.
+Without it, all proxied logins share a single rate-limit bucket.
 
 Every field has a `LINGUINE_ROUTER_*` env override, so a config file is
 optional — env vars alone are enough for containerised deploys.
@@ -480,10 +488,11 @@ throughput without config changes on the router.
 To retire a worker, stop the daemon and revoke its enrollment token:
 
 ```sh
-# (planned: admin revoke-enrollment-token --id <token-id>)
-# For now, flip the row directly:
-sqlite3 linguine.db "UPDATE node_enrollment_tokens SET status='revoked' WHERE id='<id>'"
+linguine admin revoke-enrollment-token --id <token-id>
 ```
+
+A connected worker is dropped on its next heartbeat; revocation is also
+available on the dashboard's worker-keys page.
 
 ## Security notes
 
@@ -497,7 +506,13 @@ sqlite3 linguine.db "UPDATE node_enrollment_tokens SET status='revoked' WHERE id
   reverse proxy on 443 or in-process with `nng.tls`. A plaintext `ws://`
   listener must stay loopback; the router warns if it is exposed.
 - The admin dashboard is localhost-only by design; expose it only through
-  your own TLS-terminating reverse proxy or a private network.
+  your own TLS-terminating reverse proxy or a private network. Set
+  `admin.trust_proxy = true` behind one so per-IP login throttling and audit
+  IP addresses reflect real clients.
+- Proxied /v1 responses have an inactivity watchdog (`http.stream_idle_timeout`,
+  default 2m): a worker that dies or stalls mid-response fails the request
+  cleanly instead of hanging the client, and the worker is told to stop
+  generating (aborted dispatches) when a client disconnects.
 - The router persists an Ed25519 signer key and an admin session secret;
   rotate both to invalidate outstanding enrollment tokens and dashboard
   sessions respectively. Revoking an admin key also kills its dashboard

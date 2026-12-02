@@ -66,6 +66,11 @@ type Deps struct {
 	Claims        func() []fleet.NodeView
 	Listen        string
 	SessionSecret []byte // HMAC key for the session cookie
+	// TrustProxy makes c.IP() honour X-Forwarded-For from loopback proxies,
+	// so per-IP login throttling and audit remote_ip values reflect real
+	// client addresses behind the recommended reverse proxy. Leave false
+	// when the dashboard is reached directly.
+	TrustProxy bool
 }
 
 // Server is the admin dashboard.
@@ -84,6 +89,22 @@ type Server struct {
 
 // New constructs an admin dashboard server. Call Start to run it.
 func New(deps Deps) *Server {
+	app := fiber.New()
+	if deps.TrustProxy {
+		// Loopback-only trust: the documented deployment fronts the dashboard
+		// with a localhost reverse proxy, so X-Forwarded-For is honoured only
+		// when the connection itself comes from the loopback interface.
+		app = fiber.New(fiber.Config{
+			TrustProxy: true,
+			// ProxyHeader must be named explicitly (Fiber's default is empty,
+			// which leaves c.IP() on the direct peer even when TrustProxy is
+			// on): nginx/Caddy fronting the dashboard append X-Forwarded-For.
+			ProxyHeader: fiber.HeaderXForwardedFor,
+			TrustProxyConfig: fiber.TrustProxyConfig{
+				Loopback: true,
+			},
+		})
+	}
 	s := &Server{
 		keys:          deps.Keys,
 		enrollments:   deps.Enrollments,
@@ -92,7 +113,7 @@ func New(deps Deps) *Server {
 		claims:        deps.Claims,
 		listen:        deps.Listen,
 		sessionSecret: deps.SessionSecret,
-		app:           fiber.New(),
+		app:           app,
 		limiter:       newLoginLimiter(loginLimit, loginWindow),
 		nonces:        newNonceStore(),
 	}
@@ -344,7 +365,8 @@ func (s *Server) keysCreate(c fiber.Ctx) error {
 		return c.Redirect().Status(fiber.StatusSeeOther).To("/admin/keys?error=" + url.QueryEscape("name is required"))
 	}
 	raw := auth.GenerateAPIKey()
-	ak, err := s.keys.Create(c.Context(), name, raw)
+	// The dashboard only mints client keys; admin keys stay CLI-only.
+	ak, err := s.keys.Create(c.Context(), name, raw, "client")
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).SendString("key create failed")
 	}

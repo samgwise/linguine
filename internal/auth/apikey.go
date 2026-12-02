@@ -142,8 +142,13 @@ type APIKeyRepo struct {
 // NewAPIKeyRepo wraps a database connection for API key storage.
 func NewAPIKeyRepo(db *sql.DB) *APIKeyRepo { return &APIKeyRepo{db: db} }
 
-// Create hashes raw, stores a new api_keys row, and returns the record.
-func (r *APIKeyRepo) Create(ctx context.Context, name, raw string) (*APIKey, error) {
+// Create hashes raw, stores a new api_keys row with the given role, and
+// returns the record. The role is part of the single INSERT so a crash can
+// never leave a key with its default role instead of the intended one.
+func (r *APIKeyRepo) Create(ctx context.Context, name, raw, role string) (*APIKey, error) {
+	if role == "" {
+		role = defaultKeyRole
+	}
 	hash, err := HashAPIKey(raw)
 	if err != nil {
 		return nil, err
@@ -152,7 +157,7 @@ func (r *APIKeyRepo) Create(ctx context.Context, name, raw string) (*APIKey, err
 		ID:     uuid.NewString(),
 		Name:   name,
 		Prefix: PrefixOf(raw),
-		Role:   defaultKeyRole,
+		Role:   role,
 		Status: "active",
 	}
 	// Timestamps are written explicitly: SQLite's CURRENT_TIMESTAMP has

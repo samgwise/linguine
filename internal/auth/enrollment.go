@@ -28,6 +28,8 @@ type EnrollmentRepo struct {
 }
 
 // NewEnrollmentRepo wraps a database connection and the router's signer.
+// The signer is required only by Create; a nil signer is fine for callers
+// that only list or revoke tokens (e.g. the admin CLI).
 func NewEnrollmentRepo(db *sql.DB, signer *Signer) *EnrollmentRepo {
 	return &EnrollmentRepo{db: db, signer: signer}
 }

@@ -3,8 +3,10 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +25,15 @@ type TLSFiles struct {
 type HTTPConfig struct {
 	Listen string   `toml:"listen"`
 	TLS    TLSFiles `toml:"tls"`
+	// BodyLimit caps the request body size in bytes. Audio transcription
+	// uploads are multipart forms carrying whole audio files, so the default
+	// leaves headroom over OpenAI's 25 MB client-side limit.
+	BodyLimit int `toml:"body_limit"`
+	// StreamIdleTimeout bounds how long a proxied response may go without
+	// producing a mesh frame before the router gives up on it. This is an
+	// inactivity timeout, not a total-duration cap: a healthy stream resets
+	// it on every chunk, however long the generation runs.
+	StreamIdleTimeout Duration `toml:"stream_idle_timeout"`
 }
 
 // DBConfig is the embedded SQLite control-plane database.
@@ -47,6 +58,10 @@ type NNGConfig struct {
 type AdminConfig struct {
 	Listen            string `toml:"listen"`
 	SessionSecretPath string `toml:"session_secret_path"`
+	// TrustProxy makes the dashboard honour X-Forwarded-For from loopback
+	// proxies so per-IP login throttling and admin audit remote_ip values
+	// reflect real client addresses. Leave false when not behind a proxy.
+	TrustProxy bool `toml:"trust_proxy"`
 }
 
 // RouterConfig is the central router's configuration.
@@ -64,7 +79,9 @@ func defaultRouterConfig() *RouterConfig {
 			Listen: "0.0.0.0:8443",
 			// TLS disabled by default: serve plain HTTP for local/reverse-proxy
 			// use. Operators enable TLS and provide cert/key for production.
-			TLS: TLSFiles{Enabled: false},
+			TLS:               TLSFiles{Enabled: false},
+			BodyLimit:         32 * 1024 * 1024,
+			StreamIdleTimeout: Duration(2 * time.Minute),
 		},
 		DB:     DBConfig{Path: "linguine.db"},
 		Signer: SignerConfig{KeyPath: "linguine-signer.key"},
@@ -125,6 +142,8 @@ func (c *RouterConfig) Validate() error {
 func applyRouterEnv(c *RouterConfig) {
 	envStr("LINGUINE_ROUTER_HTTP_LISTEN", &c.HTTP.Listen)
 	envBool("LINGUINE_ROUTER_HTTP_TLS_ENABLED", &c.HTTP.TLS.Enabled)
+	envInt("LINGUINE_ROUTER_HTTP_BODY_LIMIT", &c.HTTP.BodyLimit)
+	envDuration("LINGUINE_ROUTER_HTTP_STREAM_IDLE_TIMEOUT", &c.HTTP.StreamIdleTimeout)
 	envStr("LINGUINE_ROUTER_HTTP_TLS_CERT", &c.HTTP.TLS.CertFile)
 	envStr("LINGUINE_ROUTER_HTTP_TLS_KEY", &c.HTTP.TLS.KeyFile)
 	envStr("LINGUINE_ROUTER_HTTP_TLS_CA", &c.HTTP.TLS.CAFile)
@@ -136,6 +155,7 @@ func applyRouterEnv(c *RouterConfig) {
 	envStr("LINGUINE_ROUTER_NNG_TLS_CA", &c.NNG.TLS.CAFile)
 	envStr("LINGUINE_ROUTER_ADMIN_LISTEN", &c.Admin.Listen)
 	envStr("LINGUINE_ROUTER_ADMIN_SESSION_SECRET_PATH", &c.Admin.SessionSecretPath)
+	envBool("LINGUINE_ROUTER_ADMIN_TRUST_PROXY", &c.Admin.TrustProxy)
 }
 
 // WorkerRouterConfig is the worker's view of the central router.
@@ -464,11 +484,42 @@ func envStr(key string, dst *string) {
 }
 
 func envBool(key string, dst *bool) {
-	if v, ok := os.LookupEnv(key); ok {
-		if b, ok := parseBoolEnv(v); ok {
-			*dst = b
-		}
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return
 	}
+	b, parsed := parseBoolEnv(v)
+	if !parsed {
+		log.Printf("config: WARNING: %s=%q is not a valid boolean (want true/false/1/0/yes/no/on/off); ignoring", key, v)
+		return
+	}
+	*dst = b
+}
+
+func envInt(key string, dst *int) {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil {
+		log.Printf("config: WARNING: %s=%q is not a valid integer; ignoring", key, v)
+		return
+	}
+	*dst = n
+}
+
+func envDuration(key string, dst *Duration) {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		log.Printf("config: WARNING: %s=%q is not a valid duration (e.g. \"90s\", \"5m\"); ignoring", key, v)
+		return
+	}
+	*dst = Duration(d)
 }
 
 func parseBoolEnv(v string) (bool, bool) {

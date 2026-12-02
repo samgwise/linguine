@@ -196,12 +196,8 @@ func TestPhase1aIntegration(t *testing.T) {
 	// Log into the dashboard with an admin key and confirm it renders both
 	// nodes and the recent request.
 	adminKey := auth.GenerateAPIKey()
-	ak, err := h.keys.Create(context.Background(), "dashboard-admin", adminKey)
-	if err != nil {
+	if _, err := h.keys.Create(context.Background(), "dashboard-admin", adminKey, "admin"); err != nil {
 		t.Fatalf("create admin key: %v", err)
-	}
-	if _, err := h.db.Exec(`UPDATE api_keys SET role = 'admin' WHERE id = ?`, ak.ID); err != nil {
-		t.Fatalf("set admin role: %v", err)
 	}
 	secret := []byte("phase1a-test-secret")
 	adminSrv := admin.New(admin.Deps{
