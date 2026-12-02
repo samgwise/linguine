@@ -16,8 +16,10 @@ type Engine interface {
 	// Proxy forwards the request body to the local OpenAI-compatible
 	// endpoint at the given ingress path and returns the response body
 	// reader. The caller owns the reader and must close it. The context
-	// bounds the request lifetime.
-	Proxy(ctx context.Context, path string, body []byte) (io.ReadCloser, error)
+	// bounds the request lifetime. The client's content type travels with
+	// the request: multipart audio forms lose their boundary — and their
+	// file part — if it is replaced.
+	Proxy(ctx context.Context, path string, contentType string, body []byte) (io.ReadCloser, error)
 }
 
 // ProxyEngine forwards to an already-running OpenAI-compatible endpoint. It
@@ -49,12 +51,17 @@ func (e *ProxyEngine) upstreamURL(path string) string {
 }
 
 // Proxy implements Engine.
-func (e *ProxyEngine) Proxy(ctx context.Context, path string, body []byte) (io.ReadCloser, error) {
+func (e *ProxyEngine) Proxy(ctx context.Context, path string, contentType string, body []byte) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.upstreamURL(path), bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("engine: build request: %w", err)
 	}
-	req.Header.Set("Content-Type", "application/json")
+	// Pass the client's content type through (JSON bodies, multipart audio
+	// forms); an empty type falls back to the JSON default.
+	if contentType == "" {
+		contentType = "application/json"
+	}
+	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", "text/event-stream")
 	resp, err := e.Client.Do(req)
 	if err != nil {

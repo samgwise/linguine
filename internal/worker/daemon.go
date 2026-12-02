@@ -338,7 +338,7 @@ func (d *Daemon) handleJob(ctx context.Context, backtrace []byte, env *protocol.
 		releaseResource = release
 		defer releaseResource()
 	}
-	body, err := eng.Engine.Proxy(ctx, path, env.Payload)
+	body, err := eng.Engine.Proxy(ctx, path, env.ContentType, env.Payload)
 	if err != nil {
 		d.sendFrame(backtrace, env.ReqID, &protocol.Frame{Type: protocol.FrameTypeError, Payload: []byte(err.Error())})
 		return

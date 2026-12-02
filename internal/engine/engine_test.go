@@ -28,7 +28,7 @@ func TestProxyEngineStreamsBody(t *testing.T) {
 	defer srv.Close()
 
 	eng := NewProxyEngine(srv.URL + "/v1/chat/completions")
-	body, err := eng.Proxy(context.Background(), protocol.IngressChatCompletions, []byte(`{"stream":true}`))
+	body, err := eng.Proxy(context.Background(), protocol.IngressChatCompletions, "application/json", []byte(`{"stream":true}`))
 	if err != nil {
 		t.Fatalf("proxy: %v", err)
 	}
@@ -52,7 +52,7 @@ func TestProxyEngineUpstreamError(t *testing.T) {
 	defer srv.Close()
 
 	eng := NewProxyEngine(srv.URL)
-	if _, err := eng.Proxy(context.Background(), "", []byte(`{}`)); err == nil {
+	if _, err := eng.Proxy(context.Background(), "", "application/json", []byte(`{}`)); err == nil {
 		t.Error("expected error for upstream 500")
 	}
 }
@@ -67,7 +67,7 @@ func TestProxyEngineMapsOtherIngressPathsOntoBase(t *testing.T) {
 	defer srv.Close()
 
 	eng := NewProxyEngine(srv.URL + "/v1/chat/completions")
-	body, err := eng.Proxy(context.Background(), protocol.IngressAudioTranscriptions, []byte("multipart-body"))
+	body, err := eng.Proxy(context.Background(), protocol.IngressAudioTranscriptions, "multipart/form-data; boundary=test-boundary", []byte("multipart-body"))
 	if err != nil {
 		t.Fatalf("proxy: %v", err)
 	}
@@ -77,5 +77,28 @@ func TestProxyEngineMapsOtherIngressPathsOntoBase(t *testing.T) {
 	}
 	if gotPath != "/v1/audio/transcriptions" {
 		t.Errorf("upstream path: got %q want /v1/audio/transcriptions", gotPath)
+	}
+}
+
+func TestProxyEnginePreservesMultipartContentType(t *testing.T) {
+	var gotContentType string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotContentType = r.Header.Get("Content-Type")
+		w.Write([]byte(`{"text":"hi"}`))
+	}))
+	defer srv.Close()
+
+	const multipart = "multipart/form-data; boundary=boundary123"
+	eng := NewProxyEngine(srv.URL)
+	body, err := eng.Proxy(context.Background(), protocol.IngressAudioTranscriptions, multipart, []byte("--boundary123"))
+	if err != nil {
+		t.Fatalf("proxy: %v", err)
+	}
+	defer body.Close()
+	if _, err := io.ReadAll(body); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if gotContentType != multipart {
+		t.Errorf("upstream content type: got %q want %q (the multipart boundary must survive)", gotContentType, multipart)
 	}
 }
