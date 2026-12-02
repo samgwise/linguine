@@ -311,6 +311,47 @@ Lifecycle notes:
 
 A worker with no `[[resources]]` behaves exactly as before.
 
+#### Worked example: whisper.cpp on demand
+
+This exact setup is exercised live against a real whisper.cpp build. Two
+things matter when pointing the driver at a whisper.cpp server: it must
+listen on the path the worker proxies (`--inference-path
+/v1/audio/transcriptions`), and its `/health` endpoint is the readiness
+probe (it answers 503 while the model loads). The start command backgrounds
+the server so it returns immediately — daemonising is the script's job:
+
+```toml
+[[resources]]
+name = "whisper"
+driver = "exec"
+start = ["sh", "-c", "nohup ~/src/whisper.cpp/build/bin/whisper-server \
+  -m ~/src/whisper.cpp/models/ggml-tiny.en.bin \
+  --host 127.0.0.1 --port 18081 \
+  --inference-path /v1/audio/transcriptions \
+  >/tmp/whisper-server.log 2>&1 & echo launched"]
+stop = ["sh", "-c", "pkill -f 'whisper-server.*--port 18081' || true"]
+ready_url = "http://127.0.0.1:18081/health"
+startup_timeout = "60s"
+ready_timeout = "120s"
+idle_evict_after = "45s"
+
+[[resources.engines]]
+name = "whisper"
+url = "http://127.0.0.1:18081/v1/chat/completions"
+serves = ["whisper-tiny.en"]
+```
+
+With this in place, the first `POST /v1/audio/transcriptions` for
+`whisper-tiny.en` cold-starts the server (tiny.en becomes ready in about a
+second on Apple silicon), subsequent requests reuse it, and after the idle
+window the worker evicts it and the process is gone.
+
+> Whisper model weights are not included in the whisper.cpp checkout —
+> download one first, e.g.
+> `curl -L -o models/ggml-tiny.en.bin \
+>  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-tiny.en.bin`
+> (the `models/for-tests-*.bin` files in the repo are empty stubs for CI).
+
 ### 6. Call it
 
 ```sh
@@ -464,9 +505,13 @@ sqlite3 linguine.db "UPDATE node_enrollment_tokens SET status='revoked' WHERE id
 
 ## What's next
 
-- **Phase 1b** (not yet built): cost-aware hot/cold model swapping across
-  the fleet — the router will decide whether to wait for a hot model or
-  trigger a swap on an idle node, based on a `WaitTime + SwapPenalty` score.
+- **Done — managed inference resources** (see the section above): on-demand
+  services with worker-side lifecycles, cold routing and eviction. The
+  two-tier cold routing in `selectNodeForModel` is the seam where the full
+  cost-aware scorer plugs in.
+- **Phase 1b** (not yet built): the full cost-aware hot/cold scoring across
+  the fleet (`WaitTime + SwapPenalty + VRAMPenalty − CacheAffinity`),
+  replacing the current hot-tier-first, fewest-connections tie-breaks.
 - **Phase 2**: capability-based routing, session affinity/KV-cache,
   failure frames, Prometheus/OpenTelemetry observability.
 - **Phase 3**: multi-tenant quotas, multi-GPU topology, self-tuning
