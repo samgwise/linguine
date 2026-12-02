@@ -185,7 +185,13 @@ func (r *nodeRegistry) persist(e *nodeEntry) {
 		fmt.Printf("[router] persist node %s: %v\n", e.id, err)
 		return
 	}
-	if catalogChanged(e.catalog, e.syncedCatalog) {
+	// syncedCatalog is written by this path and read by snapshot(); the
+	// registry mutex guards it. The DB work above and below stays outside
+	// the lock.
+	r.mu.Lock()
+	synced := e.syncedCatalog
+	r.mu.Unlock()
+	if catalogChanged(e.catalog, synced) {
 		r.syncCatalog(e)
 	}
 }
@@ -293,7 +299,9 @@ func (r *nodeRegistry) syncCatalog(e *nodeEntry) {
 		fmt.Printf("[router] sync catalog commit: %v\n", err)
 		return
 	}
+	r.mu.Lock()
 	e.syncedCatalog = append([]protocol.CatalogEntry(nil), e.catalog...)
+	r.mu.Unlock()
 }
 
 // selectLeastConnections returns the non-stale node with the smallest

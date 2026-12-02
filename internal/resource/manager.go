@@ -516,7 +516,8 @@ func (m *Manager) evictIdle(ctx context.Context) {
 	m.mu.Lock()
 	now := time.Now()
 	type candidate struct {
-		name string
+		name      string
+		idleAfter time.Duration
 	}
 	var due []candidate
 	for _, name := range m.order {
@@ -534,11 +535,11 @@ func (m *Manager) evictIdle(ctx context.Context) {
 		if now.Sub(r.readySince) < r.cfg.MinResidency {
 			continue // anti-thrash: too freshly activated to evict
 		}
-		due = append(due, candidate{name: name})
+		due = append(due, candidate{name: name, idleAfter: r.cfg.IdleEvictAfter})
 	}
 	m.mu.Unlock()
 	for _, c := range due {
-		log.Printf("[resource] %s: idle beyond %s, evicting", c.name, m.res[c.name].cfg.IdleEvictAfter)
+		log.Printf("[resource] %s: idle beyond %s, evicting", c.name, c.idleAfter)
 		m.mu.Lock()
 		m.res[c.name].evictions++
 		m.mu.Unlock()

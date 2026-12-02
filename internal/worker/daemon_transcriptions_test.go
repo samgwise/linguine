@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -139,9 +140,14 @@ func TestDaemonRoutesTranscriptionsByFormModel(t *testing.T) {
 // TestDaemonPathReachesUpstream proves the ingress path survives the mesh and
 // the worker proxies to the matching upstream endpoint.
 func TestDaemonPathReachesUpstream(t *testing.T) {
+	// gotPath is written by the stub's handler goroutine and polled by this
+	// one; guard it or the race detector (rightly) fails the test.
+	var mu sync.Mutex
 	var gotPath string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		gotPath = r.URL.Path
+		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"ok":true}`)
 	}))
@@ -174,7 +180,13 @@ func TestDaemonPathReachesUpstream(t *testing.T) {
 		t.Fatalf("dispatch: %v", err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && gotPath == "" {
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		seenPath := gotPath
+		mu.Unlock()
+		if seenPath != "" {
+			break
+		}
 		msg, err := router.Recv()
 		if err != nil {
 			continue
@@ -192,7 +204,10 @@ func TestDaemonPathReachesUpstream(t *testing.T) {
 			t.Fatalf("error frame: %s", f.Payload)
 		}
 	}
-	if gotPath != "/v1/audio/transcriptions" {
-		t.Errorf("upstream path: got %q want /v1/audio/transcriptions", gotPath)
+	mu.Lock()
+	seenPath := gotPath
+	mu.Unlock()
+	if seenPath != "/v1/audio/transcriptions" {
+		t.Errorf("upstream path: got %q want /v1/audio/transcriptions", seenPath)
 	}
 }

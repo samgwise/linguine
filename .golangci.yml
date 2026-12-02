@@ -35,8 +35,10 @@ linters:
       - linters: [errcheck]
         text: 'Error return value of .*(Write|WriteString|Fprintf|Fprintln|Copy).*is not checked'
       # Australian/British comment spellings per the project convention.
+      # Inflections need their own entries: misspell flags the whole word,
+      # so 'serialise' does not cover 'serialises'.
       - linters: [misspell]
-        text: '`(artefact|behaviour|cancelled|dialling|enrol|enrols|enrolled|enrolment|enrolments|finalised|honour|honours|serialise)` is a misspelling'
+        text: '`(artefact|behaviour|cancelled|dialled|dialling|enrol|enrols|enrolled|enrolment|enrolments|finalised|honour|honoured|honouring|honours|labelled|serialise|serialised|serialises|serialising|unlabelled)` is a misspelling'
 
 formatters:
   enable:
