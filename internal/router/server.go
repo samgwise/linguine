@@ -137,6 +137,67 @@ func (s *Server) registerRoutes() {
 	s.app.Post(protocol.IngressAudioTranscriptions, s.handleIngress(protocol.IngressAudioTranscriptions))
 	s.app.Post(protocol.IngressEmbeddings, s.handleIngress(protocol.IngressEmbeddings))
 	s.app.Post(protocol.IngressSystemOne, s.handleIngress(protocol.IngressSystemOne))
+	s.app.Get(protocol.IngressModels, s.handleModels)
+}
+
+// modelEntry mirrors the OpenAI-standard model object: clients listing
+// models via GET /v1/models expect exactly this shape.
+type modelEntry struct {
+	ID      string `json:"id"`
+	Object  string `json:"object"`
+	Created int64  `json:"created"`
+	OwnedBy string `json:"owned_by"`
+}
+
+// modelsList is the OpenAI-standard list envelope for /v1/models.
+type modelsList struct {
+	Object string       `json:"object"`
+	Data   []modelEntry `json:"data"`
+}
+
+// handleModels answers GET /v1/models with the fleet's advertised catalog,
+// so OpenAI-compatible clients can discover what is served. The list is the
+// union over non-stale nodes: hot catalog claims first, then
+// demand-activatable capabilities a request would cold-start. Models are
+// deduplicated by name with the first claim winning, matching the dispatch
+// collision rule; owned_by is the claiming engine (or its resource).
+func (s *Server) handleModels(c fiber.Ctx) error {
+	if _, err := s.authenticate(c); err != nil {
+		return c.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": fiber.Map{"message": err.Error()}})
+	}
+	data := make([]modelEntry, 0)
+	seen := make(map[string]bool)
+	add := func(name, owner string, learned time.Time) {
+		if name == "" || seen[name] {
+			return
+		}
+		seen[name] = true
+		data = append(data, modelEntry{
+			ID:      name,
+			Object:  "model",
+			Created: learned.Unix(),
+			OwnedBy: owner,
+		})
+	}
+	now := time.Now()
+	for _, e := range s.nodes.snapshot() {
+		if now.Sub(e.lastSeen) > s.nodes.staleAfter {
+			continue
+		}
+		for _, m := range e.catalog {
+			add(m.Name, m.Provider, e.lastSeen)
+		}
+		for _, r := range e.resources {
+			owner := r.Provider
+			if owner == "" {
+				owner = r.Name
+			}
+			for _, m := range r.Models {
+				add(m, owner, e.lastSeen)
+			}
+		}
+	}
+	return c.JSON(modelsList{Object: "list", Data: data})
 }
 
 // Start runs the NNG receive loop, the heartbeat consumer, the offline

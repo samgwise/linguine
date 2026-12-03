@@ -275,6 +275,12 @@ requested model; the first-listed engine is the fallback. The router dispatches
 to nodes whose advertised catalog claims the requested model, and answers 503
 with `no worker serving model …` when none does.
 
+Clients can discover what the fleet serves with the OpenAI-standard
+`GET /v1/models` (same client key): the response is the union of every
+online worker's advertised catalog — hot models first, then
+demand-activatable capabilities a request would cold-start — deduplicated
+by name, with `owned_by` naming the claiming engine or resource.
+
 Audio works the same way: `POST /v1/audio/transcriptions` (OpenAI multipart
 form) is routed to a node whose catalog claims the form's `model` — pin the
 model names on your whisper.cpp engine with `serves` — and proxied to that
