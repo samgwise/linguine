@@ -23,6 +23,11 @@ type Probe struct {
 	endpoint string
 	client   *http.Client
 	interval time.Duration
+	// apiKey, when set, authenticates the probe to the engine: every
+	// /v1/models poll carries Authorization: Bearer <apiKey> — the same
+	// credential the worker presents when proxying (llama-server
+	// --api-key, LM Studio, etc.). Empty means unauthenticated polls.
+	apiKey string
 
 	mu      sync.RWMutex
 	current []string
@@ -52,11 +57,21 @@ func WithRefreshInterval(d time.Duration) Option {
 	return func(p *Probe) { p.interval = d }
 }
 
+// WithAPIKey sets the upstream credential sent as Authorization: Bearer on
+// every /v1/models poll, for engines that require one. An empty key means
+// unauthenticated polls.
+func WithAPIKey(key string) Option {
+	return func(p *Probe) { p.apiKey = key }
+}
+
 // Refresh fetches the catalog once and caches it. It is safe for concurrent use.
 func (p *Probe) Refresh(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.endpoint, nil)
 	if err != nil {
 		return fmt.Errorf("catalog: build request: %w", err)
+	}
+	if p.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+p.apiKey)
 	}
 	resp, err := p.client.Do(req)
 	if err != nil {

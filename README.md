@@ -236,9 +236,11 @@ url = "http://127.0.0.1:8080/v1/chat/completions"  # local LLM endpoint
 If the local engine requires authentication (llama-server `--api-key`,
 LM Studio, etc.) set `api_key` — or `api_key_file`, whose trimmed contents
 are used instead — and the worker presents it as `Authorization: Bearer` on
-every proxied request. The client's mesh key is never forwarded to the
-engine: the engine only ever sees the worker's own configured credential.
-An engine without a key receives no Authorization header.
+every proxied request **and** on the `/v1/models` catalog polls that feed
+its heartbeats, so a keyed engine's models are discovered and advertised
+like any other. The client's mesh key is never forwarded to the engine:
+the engine only ever sees the worker's own configured credential. An
+engine without a key receives no Authorization header.
 
 The worker probes the local engine's `/v1/models` and advertises the catalog
 in its heartbeats, so the router knows what each node can serve.

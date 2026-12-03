@@ -74,6 +74,40 @@ func TestProbeEmptyCatalog(t *testing.T) {
 	}
 }
 
+func TestProbeSendsConfiguredAPIKey(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+	}))
+	defer srv.Close()
+
+	p := NewProbe(srv.URL, WithAPIKey("sk-engine-secret"))
+	if err := p.Refresh(context.Background()); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if gotAuth != "Bearer sk-engine-secret" {
+		t.Errorf("/v1/models Authorization: got %q want %q", gotAuth, "Bearer sk-engine-secret")
+	}
+}
+
+func TestProbeWithoutAPIKeySendsNoAuthorization(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			t.Errorf("unexpected Authorization header: %q", auth)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"data":[]}`))
+	}))
+	defer srv.Close()
+
+	p := NewProbe(srv.URL)
+	if err := p.Refresh(context.Background()); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+}
+
 func TestProbeRunRefreshesPeriodically(t *testing.T) {
 	var calls int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -34,17 +34,22 @@ var version = "dev"
 // lifecycle commands, and out-of-band changes are rare.
 const resourceInspectInterval = 15 * time.Second
 
-// newProxyEngine builds a ProxyEngine for a configured engine, resolving
-// its upstream credential (inline api_key or api_key_file) so proxied
-// requests authenticate to the engine when one is configured.
-func newProxyEngine(ec config.WorkerEngineConfig) (*engine.ProxyEngine, error) {
+// newProbedEngine builds a ProxyEngine and its catalog probe for a
+// configured engine. The upstream credential (inline api_key or
+// api_key_file) is resolved once and shared by both: the engine presents it
+// as Authorization: Bearer on proxied requests, and the probe presents it on
+// its /v1/models polls — without it, a keyed engine (llama-server
+// --api-key) answers the poll 401 and the catalog never advertises.
+func newProbedEngine(ec config.WorkerEngineConfig) (*engine.ProxyEngine, *catalog.Probe, error) {
 	key, err := ec.ResolveAPIKey()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	baseURL := strings.TrimSuffix(ec.URL, "/v1/chat/completions")
+	probe := catalog.NewProbe(baseURL, catalog.WithAPIKey(key))
 	eng := engine.NewProxyEngine(ec.URL)
 	eng.APIKey = key
-	return eng, nil
+	return eng, probe, nil
 }
 
 func main() {
@@ -79,13 +84,11 @@ func main() {
 	// pick the service up as soon as it is running.
 	var registered []worker.RegisteredEngine
 	for _, e := range engines {
-		baseURL := strings.TrimSuffix(e.URL, "/v1/chat/completions")
-		probe := catalog.NewProbe(baseURL)
-		go probe.Run(ctx)
-		proxyEng, err := newProxyEngine(e)
+		proxyEng, probe, err := newProbedEngine(e)
 		if err != nil {
 			log.Fatalf("resolve engine %s: %v", e.Name, err)
 		}
+		go probe.Run(ctx)
 		registered = append(registered, worker.RegisteredEngine{
 			Name:   e.Name,
 			Engine: proxyEng,
@@ -116,14 +119,12 @@ func main() {
 		}
 		models := make([]string, 0, len(rc.Engines))
 		for _, ec := range rc.Engines {
-			baseURL := strings.TrimSuffix(ec.URL, "/v1/chat/completions")
-			probe := catalog.NewProbe(baseURL)
-			go probe.Run(ctx)
-			models = append(models, ec.Serves...)
-			proxyEng, err := newProxyEngine(ec)
+			proxyEng, probe, err := newProbedEngine(ec)
 			if err != nil {
 				log.Fatalf("resolve engine %s: %v", ec.Name, err)
 			}
+			go probe.Run(ctx)
+			models = append(models, ec.Serves...)
 			registered = append(registered, worker.RegisteredEngine{
 				Name:     ec.Name,
 				Engine:   proxyEng,
