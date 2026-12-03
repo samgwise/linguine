@@ -229,12 +229,16 @@ nng_addr = "wss://router.example.com/mesh"  # the router's /mesh endpoint
 
 [engine]
 url = "http://127.0.0.1:8080/v1/chat/completions"  # local LLM endpoint
+# api_key = "sk-engine-…"        # Bearer key for engines that require one
+# api_key_file = "/etc/linguine/engine.key"  # …or a file holding it (trimmed)
 ```
 
-```sh
-linguine-worker --config worker.toml
-# worker node-gpu-sydney connected, proxying to default=http://127.0.0.1:8080
-```
+If the local engine requires authentication (llama-server `--api-key`,
+LM Studio, etc.) set `api_key` — or `api_key_file`, whose trimmed contents
+are used instead — and the worker presents it as `Authorization: Bearer` on
+every proxied request. The client's mesh key is never forwarded to the
+engine: the engine only ever sees the worker's own configured credential.
+An engine without a key receives no Authorization header.
 
 The worker probes the local engine's `/v1/models` and advertises the catalog
 in its heartbeats, so the router knows what each node can serve.
@@ -252,7 +256,13 @@ url = "http://127.0.0.1:11434/v1/chat/completions"
 name = "whisper"
 url = "http://127.0.0.1:8081/v1/chat/completions"
 serves = ["whisper-large-v3-turbo"]   # pin model names for backends with unhelpful /v1/models
+api_key_file = "/etc/linguine/whisper.key"   # per-engine upstream key
 ```
+
+Every `[[engines]]` and `[[resources.engines]]` entry takes its own
+`api_key`/`api_key_file` (the two are mutually exclusive). The single
+`[engine]` shorthand also honours `LINGUINE_WORKER_ENGINE_API_KEY` as an
+environment override, matching `LINGUINE_WORKER_ENGINE_URL`.
 
 Each engine gets its own catalog probe, and the worker routes each dispatched
 request to the engine whose `serves` list (or probed catalog) claims the

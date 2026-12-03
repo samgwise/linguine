@@ -30,6 +30,11 @@ type ProxyEngine struct {
 	// are mapped onto the same base URL.
 	Endpoint string
 	Client   *http.Client
+	// APIKey, when set, authenticates the worker to the engine: every
+	// proxied request carries Authorization: Bearer <APIKey>. The mesh
+	// client's own key is never forwarded — the engine only ever sees the
+	// worker's configured credential.
+	APIKey string
 }
 
 // NewProxyEngine creates a ProxyEngine for the given endpoint URL. The HTTP
@@ -63,6 +68,9 @@ func (e *ProxyEngine) Proxy(ctx context.Context, path string, contentType string
 	}
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Accept", "text/event-stream")
+	if e.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+e.APIKey)
+	}
 	resp, err := e.Client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("engine: upstream request: %w", err)

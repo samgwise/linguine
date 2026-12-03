@@ -173,6 +173,40 @@ type WorkerEngineConfig struct {
 	Name   string   `toml:"name"`
 	URL    string   `toml:"url"`
 	Serves []string `toml:"serves"` // exact model names; empty = serve whatever the probe reports
+	// APIKey authenticates the worker to this engine: it is sent as
+	// Authorization: Bearer on every proxied request (llama-server
+	// --api-key, LM Studio, etc.). The client's mesh key is never forwarded
+	// to the engine.
+	APIKey string `toml:"api_key"`
+	// APIKeyFile names a file holding the key (trimmed of surrounding
+	// whitespace), for engines whose key is managed out of band. Mutually
+	// exclusive with APIKey.
+	APIKeyFile string `toml:"api_key_file"`
+}
+
+// ResolveAPIKey returns the engine's upstream key: the inline api_key when
+// set, otherwise the trimmed contents of api_key_file. An engine with
+// neither resolves to "" and its proxied requests carry no Authorization
+// header.
+func (e WorkerEngineConfig) ResolveAPIKey() (string, error) {
+	if e.APIKey != "" && e.APIKeyFile != "" {
+		return "", fmt.Errorf("config: engine %q: api_key and api_key_file are mutually exclusive", e.Name)
+	}
+	if e.APIKey != "" {
+		return e.APIKey, nil
+	}
+	if e.APIKeyFile != "" {
+		raw, err := os.ReadFile(e.APIKeyFile)
+		if err != nil {
+			return "", fmt.Errorf("config: read engine %q api key file %s: %w", e.Name, e.APIKeyFile, err)
+		}
+		key := strings.TrimSpace(string(raw))
+		if key == "" {
+			return "", fmt.Errorf("config: engine %q api key file %s is empty", e.Name, e.APIKeyFile)
+		}
+		return key, nil
+	}
+	return "", nil
 }
 
 // Duration wraps time.Duration so TOML values can be written as strings
@@ -294,6 +328,9 @@ func (c *WorkerConfig) EffectiveEngines() ([]WorkerEngineConfig, error) {
 		if e.URL == "" {
 			return nil, errors.New("config: every [[engines]] entry needs a url")
 		}
+		if e.APIKey != "" && e.APIKeyFile != "" {
+			return nil, fmt.Errorf("config: engine %q: api_key and api_key_file are mutually exclusive", e.Name)
+		}
 		if seen[e.Name] {
 			return nil, fmt.Errorf("config: duplicate engine name %q", e.Name)
 		}
@@ -351,6 +388,9 @@ func (c *WorkerConfig) EffectiveResources() ([]WorkerResourceConfig, error) {
 		for j := range r.Engines {
 			if r.Engines[j].URL == "" {
 				return nil, fmt.Errorf("config: resource %q: every [[resources.engines]] entry needs a url", r.Name)
+			}
+			if r.Engines[j].APIKey != "" && r.Engines[j].APIKeyFile != "" {
+				return nil, fmt.Errorf("config: resource %q: engine %q: api_key and api_key_file are mutually exclusive", r.Name, r.Engines[j].Name)
 			}
 			if r.Engines[j].Name == "" {
 				r.Engines[j].Name = fmt.Sprintf("%s-%d", r.Name, j+1)
@@ -457,6 +497,7 @@ func applyWorkerEnv(c *WorkerConfig) {
 	envStr("LINGUINE_WORKER_ROUTER_TLS_FINGERPRINT", &c.Router.TLSFingerprint)
 	envStr("LINGUINE_WORKER_ROUTER_HTTP_PROXY", &c.Router.HTTPProxy)
 	envStr("LINGUINE_WORKER_ENGINE_URL", &c.Engine.URL)
+	envStr("LINGUINE_WORKER_ENGINE_API_KEY", &c.Engine.APIKey)
 }
 
 // readTOML decodes path into dst when it exists; a missing path is not an error.

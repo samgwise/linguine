@@ -80,6 +80,54 @@ func TestProxyEngineMapsOtherIngressPathsOntoBase(t *testing.T) {
 	}
 }
 
+func TestProxyEngineSendsConfiguredAPIKey(t *testing.T) {
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Write([]byte(`{"text":"hi"}`))
+	}))
+	defer srv.Close()
+
+	eng := NewProxyEngine(srv.URL)
+	eng.APIKey = "sk-engine-secret"
+	body, err := eng.Proxy(context.Background(), "", "application/json", []byte(`{}`))
+	if err != nil {
+		t.Fatalf("proxy: %v", err)
+	}
+	defer body.Close()
+	if _, err := io.ReadAll(body); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if gotAuth != "Bearer sk-engine-secret" {
+		t.Errorf("upstream Authorization: got %q want %q", gotAuth, "Bearer sk-engine-secret")
+	}
+}
+
+func TestProxyEngineWithoutAPIKeySendsNoAuthorization(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The mesh client's own key must never reach the engine: only an
+		// explicitly configured upstream key may produce the header.
+		if auth := r.Header.Get("Authorization"); auth != "" {
+			t.Errorf("unexpected Authorization header: %q", auth)
+		}
+		w.Write([]byte(`{"text":"hi"}`))
+	}))
+	defer srv.Close()
+
+	eng := NewProxyEngine(srv.URL)
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer sk-mesh-client-key")
+	_ = req // the mesh key exists only on the router side; the worker never forwards it
+	body, err := eng.Proxy(context.Background(), "", "application/json", []byte(`{}`))
+	if err != nil {
+		t.Fatalf("proxy: %v", err)
+	}
+	defer body.Close()
+	if _, err := io.ReadAll(body); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+}
+
 func TestProxyEnginePreservesMultipartContentType(t *testing.T) {
 	var gotContentType string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

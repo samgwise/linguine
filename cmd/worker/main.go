@@ -34,6 +34,19 @@ var version = "dev"
 // lifecycle commands, and out-of-band changes are rare.
 const resourceInspectInterval = 15 * time.Second
 
+// newProxyEngine builds a ProxyEngine for a configured engine, resolving
+// its upstream credential (inline api_key or api_key_file) so proxied
+// requests authenticate to the engine when one is configured.
+func newProxyEngine(ec config.WorkerEngineConfig) (*engine.ProxyEngine, error) {
+	key, err := ec.ResolveAPIKey()
+	if err != nil {
+		return nil, err
+	}
+	eng := engine.NewProxyEngine(ec.URL)
+	eng.APIKey = key
+	return eng, nil
+}
+
 func main() {
 	fs := flag.NewFlagSet("worker", flag.ExitOnError)
 	configPath := fs.String("config", "", "path to TOML config file")
@@ -69,9 +82,13 @@ func main() {
 		baseURL := strings.TrimSuffix(e.URL, "/v1/chat/completions")
 		probe := catalog.NewProbe(baseURL)
 		go probe.Run(ctx)
+		proxyEng, err := newProxyEngine(e)
+		if err != nil {
+			log.Fatalf("resolve engine %s: %v", e.Name, err)
+		}
 		registered = append(registered, worker.RegisteredEngine{
 			Name:   e.Name,
-			Engine: engine.NewProxyEngine(e.URL),
+			Engine: proxyEng,
 			Probe:  probe,
 			Serves: e.Serves,
 		})
@@ -103,9 +120,13 @@ func main() {
 			probe := catalog.NewProbe(baseURL)
 			go probe.Run(ctx)
 			models = append(models, ec.Serves...)
+			proxyEng, err := newProxyEngine(ec)
+			if err != nil {
+				log.Fatalf("resolve engine %s: %v", ec.Name, err)
+			}
 			registered = append(registered, worker.RegisteredEngine{
 				Name:     ec.Name,
-				Engine:   engine.NewProxyEngine(ec.URL),
+				Engine:   proxyEng,
 				Probe:    probe,
 				Serves:   ec.Serves,
 				Resource: rc.Name,
