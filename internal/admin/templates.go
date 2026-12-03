@@ -109,6 +109,7 @@ a { color: #0969da; }
 <a href="/admin/nodes">Nodes</a>
 <a href="/admin/audit">Audit log</a>
 <a href="/admin/keys">API keys</a>
+<a href="/admin/users">Admin users</a>
 <a href="/admin/worker-keys">Worker keys</a>
 <form method="post" action="/admin/logout" style="display:inline"><button type="submit" style="background:#636c76">Sign out</button></form>
 </header>
@@ -137,6 +138,8 @@ var (
 	keyCreatedTmpl       = mustPage(keyCreatedSource)
 	workerKeysTmpl       = mustPage(workerKeysSource)
 	workerKeyCreatedTmpl = mustPage(workerKeyCreatedSource)
+	usersTmpl            = mustPage(usersSource)
+	usersCreatedTmpl     = mustPage(usersCreatedSource)
 )
 
 func renderPage(tmpl *template.Template, data any) string {
@@ -271,6 +274,39 @@ func workerKeyCreatedPage(nodeName, raw string) string {
 		pageData: pageData{Title: "Worker key created"},
 		NodeName: nodeName,
 		RawToken: raw,
+	})
+}
+
+// usersData is the structured payload for the admin users page: the
+// admin-role keys only, plus an optional error flash (a refused self-revoke
+// or an unknown id) shown at the top of the page.
+type usersData struct {
+	pageData
+	Users []auth.APIKey
+	Error string
+}
+
+func adminUsersPage(users []auth.APIKey, errFlash string) string {
+	return renderPage(usersTmpl, usersData{
+		pageData: pageData{Title: "Admin users"},
+		Users:    users,
+		Error:    errFlash,
+	})
+}
+
+// userCreatedData carries the single-use reveal: the raw key for the named
+// operator, shown once and never retrievable again.
+type userCreatedData struct {
+	pageData
+	Name   string
+	RawKey string
+}
+
+func adminUserCreatedPage(name, raw string) string {
+	return renderPage(usersCreatedTmpl, userCreatedData{
+		pageData: pageData{Title: "Admin user created"},
+		Name:     name,
+		RawKey:   raw,
 	})
 }
 
@@ -449,6 +485,41 @@ const workerKeysSource = `{{define "content"}}
 <tr><td>{{.NodeName}}</td><td><span class="status {{.Status | lower}}">{{.Status}}</span></td><td>{{.CreatedAt | fmtTime}}</td><td>{{if .ExpiresAt.Valid}}{{if never .ExpiresAt.Time}}never{{else}}{{.ExpiresAt.Time | fmtTime}}{{end}}{{else}}—{{end}}</td><td>{{if eq .Status "active"}}<form method="post" action="/admin/worker-keys/{{.ID}}/revoke" style="display:inline;max-width:none"><button type="submit" style="background:#cf222e;padding:4px 10px;font-size:12px">Revoke</button></form>{{end}}</td></tr>
 {{- end}}
 </tbody></table>
+{{end}}`
+
+// usersSource is the admin users page: a mint form above the admin-key
+// table. No expiry column — admin keys match the CLI's semantics (no TTL).
+const usersSource = `{{define "content"}}
+{{- if .Error}}
+<div class="error">{{.Error}}</div>
+{{- end}}
+<h1>Admin users</h1>
+<div class="card">
+<h2>Create an admin user</h2>
+<form method="post" action="/admin/users">
+<label>Name <input type="text" name="name" placeholder="e.g. sam" required/></label>
+<button type="submit">Create admin user</button>
+</form>
+<p class="muted">The raw key is shown once, immediately after creation. An admin user signs in to this dashboard with their key; revoking it kills their session on the next request. Client keys for <code>/v1</code> requests live on the API keys page.</p>
+</div>
+<table><thead><tr><th>Name</th><th>Prefix</th><th>Status</th><th>Created</th><th></th></tr></thead><tbody>
+{{- if not .Users}}
+<tr><td colspan="5" class="muted">No admin users yet.</td></tr>
+{{- end}}
+{{range .Users}}
+<tr><td>{{.Name}}</td><td class="muted">{{.Prefix}}…</td><td><span class="status {{.Status | lower}}">{{.Status}}</span></td><td>{{.CreatedAt | fmtTime}}</td><td>{{if eq .Status "active"}}<form method="post" action="/admin/users/{{.ID}}/revoke" style="display:inline;max-width:none"><button type="submit" style="background:#cf222e;padding:4px 10px;font-size:12px">Revoke</button></form>{{end}}</td></tr>
+{{- end}}
+</tbody></table>
+{{end}}`
+
+// usersCreatedSource is the single-use reveal for a freshly minted admin
+// user's key — the only time the raw credential is ever shown.
+const usersCreatedSource = `{{define "content"}}
+<h1>Admin user created</h1>
+<p>Key for <strong>{{.Name}}</strong>. Store it securely now — it is shown <strong>only this once</strong> and cannot be retrieved again.</p>
+<div class="key-reveal" id="key-reveal">{{.RawKey}}</div>
+<button type="button" data-copy="#key-reveal">Copy key to clipboard</button>
+<p><a href="/admin/users">Back to admin users</a></p>
 {{end}}`
 
 const workerKeyCreatedSource = `{{define "content"}}

@@ -149,6 +149,10 @@ func (s *Server) registerRoutes() {
 	s.app.Post("/admin/worker-keys", s.workerKeysCreate)
 	s.app.Get("/admin/worker-keys/created", s.workerKeyCreatedPage)
 	s.app.Post("/admin/worker-keys/:id/revoke", s.workerKeyRevoke)
+	s.app.Get("/admin/users", s.usersPage)
+	s.app.Post("/admin/users", s.usersCreate)
+	s.app.Get("/admin/users/created", s.usersCreatedPage)
+	s.app.Post("/admin/users/:id/revoke", s.usersRevoke)
 }
 
 // cspHeader sets a strict Content-Security-Policy on admin pages. htmx is
@@ -413,6 +417,100 @@ func (s *Server) keyRevoke(c fiber.Ctx) error {
 		StatusCode: fiber.StatusOK,
 	})
 	return c.Redirect().Status(fiber.StatusSeeOther).To("/admin/keys")
+}
+
+// usersPage renders the admin users page: the operator accounts that can
+// sign in to this dashboard. An admin user is an admin-role API key, so the
+// list is the full key list filtered to role=admin — the API keys page
+// remains the inventory of every key (all roles).
+func (s *Server) usersPage(c fiber.Ctx) error {
+	keys, err := s.keys.List(c.Context())
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).SendString("key list query failed")
+	}
+	admins := make([]auth.APIKey, 0, len(keys))
+	for _, k := range keys {
+		if k.Role == "admin" {
+			admins = append(admins, k)
+		}
+	}
+	return c.Type("html").SendString(adminUsersPage(admins, c.Query("error", "")))
+}
+
+// usersCreate mints an admin user (an admin-role API key), records the audit
+// event, and redirects to the single-use reveal page. The dashboard already
+// required an admin key to get here — admins beget admins by design; client
+// keys are minted on the API keys page.
+func (s *Server) usersCreate(c fiber.Ctx) error {
+	name := strings.TrimSpace(c.FormValue("name"))
+	if name == "" {
+		return c.Redirect().Status(fiber.StatusSeeOther).To("/admin/users?error=" + url.QueryEscape("name is required"))
+	}
+	raw := auth.GenerateAPIKey()
+	ak, err := s.keys.Create(c.Context(), name, raw, "admin")
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).SendString("admin user create failed")
+	}
+	_ = s.audit.RecordAdminEvent(audit.AdminEvent{
+		Event:      "admin_user_created",
+		APIKeyID:   ak.ID,
+		RemoteIP:   c.IP(),
+		StatusCode: fiber.StatusOK,
+	})
+	nonce, err := s.nonces.put(raw)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).SendString("admin user create failed")
+	}
+	return c.Redirect().Status(fiber.StatusSeeOther).To("/admin/users/created?name=" + url.QueryEscape(ak.Name) + "&nonce=" + url.QueryEscape(nonce))
+}
+
+// usersCreatedPage shows the raw key exactly once, same mechanics as the
+// other reveals: take() deletes the nonce so refreshes and replays redirect
+// back to the list, and no-store keeps the key out of browser and proxy
+// caches.
+func (s *Server) usersCreatedPage(c fiber.Ctx) error {
+	raw, ok := s.nonces.take(c.Query("nonce"))
+	if !ok {
+		return c.Redirect().Status(fiber.StatusSeeOther).To("/admin/users")
+	}
+	c.Set(fiber.HeaderCacheControl, "no-store")
+	return c.Type("html").SendString(adminUserCreatedPage(c.Query("name"), raw))
+}
+
+// usersRevoke revokes an admin user's key. The key's dashboard sessions die
+// on its next request (requireSession re-checks ActiveByID). The key of the
+// current session cannot revoke itself here — accidental self-lockout is
+// too easy (use the CLI if you really mean it) — and only admin keys are
+// revocable from this page, so the audit trail stays truthful.
+func (s *Server) usersRevoke(c fiber.Ctx) error {
+	id := c.Params("id")
+	if sessionID, _ := c.Locals("adminKeyID").(string); id == sessionID {
+		return c.Redirect().Status(fiber.StatusSeeOther).To("/admin/users?error=" + url.QueryEscape("cannot revoke the key of your own session"))
+	}
+	keys, err := s.keys.List(c.Context())
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).SendString("key list query failed")
+	}
+	isAdmin := false
+	for _, k := range keys {
+		if k.ID == id && k.Role == "admin" {
+			isAdmin = true
+			break
+		}
+	}
+	if !isAdmin {
+		return c.Redirect().Status(fiber.StatusSeeOther).To("/admin/users?error=" + url.QueryEscape("no such admin user"))
+	}
+	if err := s.keys.Revoke(c.Context(), id); err != nil {
+		return c.Redirect().Status(fiber.StatusSeeOther).To("/admin/users?error=" + url.QueryEscape("no such admin user"))
+	}
+	_ = s.audit.RecordAdminEvent(audit.AdminEvent{
+		Event:      "admin_user_revoked",
+		APIKeyID:   id,
+		RemoteIP:   c.IP(),
+		StatusCode: fiber.StatusOK,
+	})
+	return c.Redirect().Status(fiber.StatusSeeOther).To("/admin/users")
 }
 
 // workerKeysPage renders the worker enrolment token management page: a mint

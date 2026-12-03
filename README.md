@@ -193,6 +193,9 @@ compromised or retired key (id is printed at creation):
 linguine admin revoke-key --id <api-key-id>
 ```
 
+Admin users (dashboard operators) can also be created and revoked from the
+Admin users page in the dashboard; the CLI works for both roles.
+
 Revocation takes effect immediately: `/v1` calls fail on their next use and
 admin dashboard sessions die on the next request. Key creation and revocation
 are also available in the dashboard's API keys page (client keys only).
@@ -437,9 +440,11 @@ Sign in at `/admin/login` with the **admin API key** (the one created with
 
 Pages: dashboard home (fleet summary), node inventory (auto-refreshes every
 5s), node detail, request audit log (request history plus admin auth events),
-and API keys — create and revoke client keys from the browser (admin keys stay
-CLI-only; the raw key of a newly created key is shown once, exactly like the
-CLI).
+API keys (create and revoke client keys from the browser), admin users —
+create and revoke operator accounts, each an admin-role API key that signs in
+to the dashboard (revocation kills that user's session on the next request;
+the raw key of a newly created credential is shown once, exactly like the
+CLI), and worker keys — mint and revoke worker enrolment tokens.
 
 ## Production ingress (one 443)
 

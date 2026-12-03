@@ -219,7 +219,7 @@ var ErrClosed = errors.New("audit: repo closed")
 // backpressure constraints.
 type AdminEvent struct {
 	ID         int64
-	Event      string // login_failed | login_throttled | login_ok | key_created | key_revoked | enrollment_created | enrollment_revoked
+	Event      string // login_failed | login_throttled | login_ok | key_created | key_revoked | enrollment_created | enrollment_revoked | admin_user_created | admin_user_revoked
 	APIKeyID   string
 	RemoteIP   string
 	StatusCode int
