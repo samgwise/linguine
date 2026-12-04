@@ -75,6 +75,120 @@ func RequestModel(path, contentType string, body []byte) string {
 	return ParseModel(body)
 }
 
+// Usage carries the token counts an engine reports for one request.
+type Usage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+}
+
+// ParseResponseUsage extracts the usage object from a buffered OpenAI-style
+// response body. ok is false for bodies without a parseable usage object
+// (plain-text transcription output, error envelopes) — callers record zeros.
+func ParseResponseUsage(body []byte) (Usage, bool) {
+	var v struct {
+		Usage *Usage `json:"usage"`
+	}
+	if err := json.Unmarshal(body, &v); err != nil || v.Usage == nil {
+		return Usage{}, false
+	}
+	return *v.Usage, true
+}
+
+// InjectStreamUsage rewrites a streaming chat request body to request the
+// engine's final usage chunk (stream_options.include_usage), so the router
+// can audit token counts without parsing the token stream. It returns the
+// possibly rewritten body and whether it changed anything: bodies that are
+// not streaming JSON, or whose client already asked for usage, come back
+// unchanged with false (in the latter case the engine's usage chunk must
+// stay visible to the client, since they asked for it).
+func InjectStreamUsage(body []byte) ([]byte, bool) {
+	if len(body) == 0 || !json.Valid(body) {
+		return body, false
+	}
+	var probe struct {
+		Stream        bool `json:"stream"`
+		StreamOptions *struct {
+			IncludeUsage bool `json:"include_usage"`
+		} `json:"stream_options"`
+	}
+	if err := json.Unmarshal(body, &probe); err != nil {
+		return body, false
+	}
+	if !probe.Stream || (probe.StreamOptions != nil && probe.StreamOptions.IncludeUsage) {
+		return body, false
+	}
+	var v map[string]any
+	if err := json.Unmarshal(body, &v); err != nil {
+		return body, false
+	}
+	v["stream_options"] = map[string]any{"include_usage": true}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return body, false
+	}
+	return out, true
+}
+
+// HarvestSSEUsage scans one chunk-frame payload (one or more `data: {...}`
+// SSE events) for a usage-only event — the empty-choices chunk engines emit
+// at the end of a stream that requested usage. When dropUsageEvent is set
+// (the router injected the include_usage request the client never made),
+// matching events are removed from the returned payload so the client sees
+// no frame it did not ask for; otherwise the payload is forwarded intact.
+// Either way the harvested counts, if any, are returned.
+func HarvestSSEUsage(payload []byte, dropUsageEvent bool) (forwarded []byte, usage Usage, found bool) {
+	if !bytes.Contains(payload, []byte("data:")) {
+		return payload, usage, false
+	}
+	const sep = "\n\n"
+	events := bytes.Split(payload, []byte(sep))
+	kept := make([][]byte, 0, len(events))
+	dropped := false
+	for _, ev := range events {
+		if u, ok := parseUsageOnlyEvent(ev); ok {
+			usage = u
+			found = true
+			if dropUsageEvent {
+				dropped = true
+				continue
+			}
+		}
+		kept = append(kept, ev)
+	}
+	if !dropped {
+		return payload, usage, found
+	}
+	out := bytes.Join(kept, []byte(sep))
+	// Preserve the SSE event terminator the engine's framing carried.
+	if len(out) > 0 && !bytes.HasSuffix(out, []byte(sep)) {
+		out = append(out, []byte(sep)...)
+	}
+	return out, usage, found
+}
+
+// parseUsageOnlyEvent reports whether one SSE event's data line carries the
+// empty-choices usage chunk, returning its token counts.
+func parseUsageOnlyEvent(event []byte) (Usage, bool) {
+	for _, line := range bytes.Split(event, []byte("\n")) {
+		data, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
+		if !ok {
+			continue
+		}
+		data = bytes.TrimSpace(data)
+		var chunk struct {
+			Choices []json.RawMessage `json:"choices"`
+			Usage   *Usage            `json:"usage"`
+		}
+		if err := json.Unmarshal(data, &chunk); err != nil {
+			continue // [DONE] markers and comment lines
+		}
+		if chunk.Usage != nil && len(chunk.Choices) == 0 {
+			return *chunk.Usage, true
+		}
+	}
+	return Usage{}, false
+}
+
 // RewriteModel replaces the "model" field of an OpenAI-style JSON request
 // body, returning the rewritten body. Used by the router's alias resolution:
 // the client names the alias, the engine sees the real model. Bodies that

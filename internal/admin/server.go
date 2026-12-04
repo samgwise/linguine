@@ -147,6 +147,7 @@ func (s *Server) registerRoutes() {
 	s.app.Get("/admin", s.home)
 	s.app.Get("/admin/nodes", s.nodesPage)
 	s.app.Get("/admin/nodes/:id", s.nodeDetailPage)
+	s.app.Get("/admin/metrics", s.metricsPage)
 	s.app.Get("/admin/audit", s.auditPage)
 	s.app.Get("/admin/keys", s.keysPage)
 	s.app.Post("/admin/keys", s.keysCreate)
@@ -346,6 +347,41 @@ func (s *Server) nodeDetailPage(c fiber.Ctx) error {
 		}
 	}
 	return c.Status(fiber.StatusNotFound).SendString("node not found")
+}
+
+// Metrics query windows: the windowed aggregates for the cards and tables,
+// and the daily series depth. The htmx poll re-runs the same queries every
+// 30s (the interval is baked into the template's hx-trigger, like the nodes
+// table's 5s).
+const (
+	metricsWindow = 24 * time.Hour
+	metricsDays   = 14
+)
+
+// metricsPage renders the usage metrics page: windowed totals, per-model
+// and per-node aggregates, and daily volume. Fragment requests (the 30s
+// htmx self-poll) get the panels only, without page chrome.
+func (s *Server) metricsPage(c fiber.Ctx) error {
+	summary, err := s.audit.Summary(c.Context(), metricsWindow)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).SendString("metrics summary query failed")
+	}
+	byModel, err := s.audit.ByModel(c.Context(), metricsWindow)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).SendString("metrics by-model query failed")
+	}
+	byNode, err := s.audit.ByNode(c.Context(), metricsWindow)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).SendString("metrics by-node query failed")
+	}
+	daily, err := s.audit.DailySeries(c.Context(), metricsDays)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).SendString("metrics daily query failed")
+	}
+	if isFragmentRequest(c) {
+		return c.Type("html").SendString(metricsPanels(summary, byModel, byNode, daily))
+	}
+	return c.Type("html").SendString(metricsPage(summary, byModel, byNode, daily))
 }
 
 func (s *Server) auditPage(c fiber.Ctx) error {

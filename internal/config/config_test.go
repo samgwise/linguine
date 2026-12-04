@@ -131,6 +131,58 @@ func TestRouterRejectsNonWSMeshScheme(t *testing.T) {
 	}
 }
 
+func TestRouterAuditDefaults(t *testing.T) {
+	cfg, err := LoadRouter("")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.Audit.RetentionDays != 30 {
+		t.Errorf("audit.retention_days default: got %d want 30", cfg.Audit.RetentionDays)
+	}
+	if cfg.Audit.PruneInterval != Duration(time.Hour) {
+		t.Errorf("audit.prune_interval default: got %v want 1h", cfg.Audit.PruneInterval.D())
+	}
+}
+
+func TestRouterAuditTOMLOverrides(t *testing.T) {
+	path := writeTOML(t, "router.toml", `
+audit.retention_days = 7
+audit.prune_interval = "15m"
+`)
+	cfg, err := LoadRouter(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.Audit.RetentionDays != 7 {
+		t.Errorf("audit.retention_days: got %d want 7", cfg.Audit.RetentionDays)
+	}
+	if cfg.Audit.PruneInterval != Duration(15*time.Minute) {
+		t.Errorf("audit.prune_interval: got %v want 15m", cfg.Audit.PruneInterval.D())
+	}
+}
+
+func TestRouterAuditEnvOverrides(t *testing.T) {
+	t.Setenv("LINGUINE_ROUTER_AUDIT_RETENTION_DAYS", "3")
+	t.Setenv("LINGUINE_ROUTER_AUDIT_PRUNE_INTERVAL", "10m")
+	cfg, err := LoadRouter("")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.Audit.RetentionDays != 3 {
+		t.Errorf("env audit.retention_days should win: got %d", cfg.Audit.RetentionDays)
+	}
+	if cfg.Audit.PruneInterval != Duration(10*time.Minute) {
+		t.Errorf("env audit.prune_interval should win: got %v", cfg.Audit.PruneInterval.D())
+	}
+}
+
+func TestRouterAuditRejectsNegativeRetention(t *testing.T) {
+	path := writeTOML(t, "router.toml", `audit.retention_days = -1`)
+	if _, err := LoadRouter(path); err == nil {
+		t.Error("expected validation error for a negative audit.retention_days")
+	}
+}
+
 func TestWorkerDefaults(t *testing.T) {
 	t.Setenv("LINGUINE_WORKER_NODE_ID", "node-1")
 	t.Setenv("LINGUINE_WORKER_ENROLLMENT_TOKEN", "tok")

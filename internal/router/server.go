@@ -505,18 +505,28 @@ func (s *Server) handleIngress(path string) func(fiber.Ctx) error {
 		reqID := uuid.NewString()
 		ch := make(chan *protocol.Frame, sessionBufferSize)
 		s.sessions.Store(reqID, ch)
+		streamed := isStream(body)
+		// Streaming requests ask the engine for its final usage chunk so the
+		// audit captures token counts. When the router injects the request,
+		// the resulting usage-only event is harvested and withheld from the
+		// client — they never asked to see it.
+		dropUsageChunk := false
+		if streamed {
+			body, dropUsageChunk = protocol.InjectStreamUsage(body)
+		}
 		env := &protocol.Envelope{ReqID: reqID, Path: path, ContentType: contentType, Payload: body}
 		if err := s.nng.SendTo(node.pipe, env.Encode()); err != nil {
 			s.sessions.Delete(reqID)
 			return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": fiber.Map{"message": "dispatch failed"}})
 		}
 		ac := auditContext{
-			apiKeyID:    ak.ID,
-			nodeID:      node.id,
-			modelReq:    modelRequested,
-			modelServed: node.activeModel,
-			start:       time.Now(),
-			streamed:    isStream(body),
+			apiKeyID:       ak.ID,
+			nodeID:         node.id,
+			modelReq:       modelRequested,
+			modelServed:    node.activeModel,
+			start:          time.Now(),
+			streamed:       streamed,
+			dropUsageChunk: dropUsageChunk,
 		}
 		if ac.streamed {
 			return s.streamResponse(c, reqID, node, ch, ac)
@@ -556,7 +566,14 @@ func (s *Server) streamResponse(c fiber.Ctx, reqID string, node *nodeEntry, ch c
 			}
 			switch f.Type {
 			case protocol.FrameTypeChunk:
-				_, _ = w.Write(f.Payload)
+				ac.observeTTFT()
+				payload := f.Payload
+				if fwd, usage, found := protocol.HarvestSSEUsage(payload, ac.dropUsageChunk); found {
+					ac.promptTokens = usage.PromptTokens
+					ac.completionTokens = usage.CompletionTokens
+					payload = fwd
+				}
+				_, _ = w.Write(payload)
 				if err := w.Flush(); err != nil {
 					// Client disconnected mid-stream; record the audit as 502,
 					// stop, and let the worker cancel the upstream request.
@@ -591,9 +608,14 @@ func (s *Server) bufferedResponse(c fiber.Ctx, reqID string, node *nodeEntry, ch
 		}
 		switch f.Type {
 		case protocol.FrameTypeChunk:
+			ac.observeTTFT()
 			buf.Write(f.Payload)
 		case protocol.FrameTypeEOF:
 			c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
+			if usage, ok := protocol.ParseResponseUsage(buf.Bytes()); ok {
+				ac.promptTokens = usage.PromptTokens
+				ac.completionTokens = usage.CompletionTokens
+			}
 			s.recordAudit(ac, fiber.StatusOK)
 			return c.Status(fiber.StatusOK).Send(buf.Bytes())
 		case protocol.FrameTypeError:
@@ -622,9 +644,11 @@ func isStream(body []byte) bool {
 }
 
 // auditContext carries the data needed to record a request_audit_logs row,
-// captured at dispatch and finalised on stream/buffer completion.
-// Token counts and TTFT are best-effort: proper usage parsing arrives with
-// the observability/session-affinity work in Phase 2; 1a records 0.
+// captured at dispatch and finalised on stream/buffer completion. Token
+// counts and TTFT are harvested from the response as it crosses the router:
+// from the engine's usage object (buffered) or the usage-only SSE chunk
+// (streamed). Endpoints whose engines report no usage (some audio forms)
+// record zeros — best-effort by design.
 type auditContext struct {
 	apiKeyID    string
 	nodeID      string
@@ -632,6 +656,14 @@ type auditContext struct {
 	modelServed string
 	start       time.Time
 	streamed    bool
+	// dropUsageChunk suppresses the engine's usage-only SSE event from the
+	// client stream when the router injected the include_usage request the
+	// client never made. When the client asked for usage itself, the chunk
+	// passes through and is still harvested for the audit.
+	dropUsageChunk   bool
+	promptTokens     int
+	completionTokens int
+	ttftMs           int
 }
 
 func (s *Server) recordAudit(ac auditContext, status int) {
@@ -643,14 +675,27 @@ func (s *Server) recordAudit(ac auditContext, status int) {
 		served = ac.modelReq
 	}
 	s.audit.Record(audit.Entry{
-		APIKeyID:        ac.apiKeyID,
-		NodeID:          ac.nodeID,
-		ModelRequested:  ac.modelReq,
-		ModelServed:     served,
-		TotalDurationMs: int(time.Since(ac.start).Milliseconds()),
-		WasStreamed:     ac.streamed,
-		StatusCode:      status,
+		APIKeyID:         ac.apiKeyID,
+		NodeID:           ac.nodeID,
+		ModelRequested:   ac.modelReq,
+		ModelServed:      served,
+		PromptTokens:     ac.promptTokens,
+		CompletionTokens: ac.completionTokens,
+		TTFTMs:           ac.ttftMs,
+		TotalDurationMs:  int(time.Since(ac.start).Milliseconds()),
+		WasStreamed:      ac.streamed,
+		StatusCode:       status,
 	})
+}
+
+// observeTTFT stamps the time to first response byte, once per request;
+// later calls are no-ops. ttftMs doubles as the seen-first-chunk flag:
+// a sub-millisecond first token still records a positive count, so the
+// zero value only ever means "not observed yet".
+func (ac *auditContext) observeTTFT() {
+	if ac.ttftMs == 0 {
+		ac.ttftMs = int(time.Since(ac.start).Milliseconds())
+	}
 }
 
 func tlsConfig(t config.TLSFiles) (*tls.Config, error) {

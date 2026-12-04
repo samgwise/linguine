@@ -5,8 +5,9 @@
 // This file is the single source of truth for the database schema. It stays
 // in sync with the implemented migrations in internal/store/migrations/*.sql.
 // Phase 0 implemented auth + node inventory; Phase 1a adds the node model
-// catalog and request audit log. Swap logs, aliases, sessions, KV-cache stats
-// and capability profiles arrive in later phases and are added here when their
+// catalog and request audit log; migration 008 adds the metrics aggregation
+// indexes over the audit log. Swap logs, sessions, KV-cache stats and
+// capability profiles arrive in later phases and are added here when their
 // migrations land.
 // ============================================================================
 
@@ -113,7 +114,14 @@ Table request_audit_logs {
   status_code        integer [not null, default: 200]
   created_at         datetime [not null, default: `CURRENT_TIMESTAMP`]
 
-  Note: 'Audit and usage history for dashboard charts and rate limiting. Written async so the /v1 hot path never blocks on SQLite.'
+  indexes {
+    (created_at)
+    (node_id)
+    (model_served, created_at)
+    (api_key_id, created_at)
+  }
+
+  Note: 'Audit and usage history for dashboard charts and rate limiting. Written async so the /v1 hot path never blocks on SQLite. The admin metrics page aggregates over these rows (per model, node and day, including realised tokens-per-second derived from completion_tokens and duration minus TTFT); a background pruner deletes rows older than the configured retention window.'
 }
 
 Table admin_audit_logs {

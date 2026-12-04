@@ -24,6 +24,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	adminpkg "github.com/samgw/linguine/internal/admin"
 	"github.com/samgw/linguine/internal/alias"
@@ -120,6 +121,9 @@ func serve(configPath string) error {
 
 	auditRepo := audit.NewRepo(st.DB(), 256)
 	defer auditRepo.Close()
+	pruner := audit.NewPruner(st.DB(), time.Duration(cfg.Audit.RetentionDays)*24*time.Hour, cfg.Audit.PruneInterval.D())
+	pruner.Start()
+	defer pruner.Stop()
 
 	nng, err := mesh.NewRouter()
 	if err != nil {

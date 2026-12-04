@@ -108,6 +108,7 @@ a { color: #0969da; }
 <span class="brand">linguine</span>
 <a href="/admin">Dashboard</a>
 <a href="/admin/nodes">Nodes</a>
+<a href="/admin/metrics">Metrics</a>
 <a href="/admin/audit">Audit log</a>
 <a href="/admin/keys">API keys</a>
 <a href="/admin/users">Admin users</a>
@@ -134,6 +135,7 @@ var (
 	homeTmpl             = mustPage(homeSource)
 	nodesTmpl            = mustPage(nodesSource)
 	nodeDetailTmpl       = mustPage(nodeDetailSource)
+	metricsTmpl          = mustPage(metricsSource)
 	auditTmpl            = mustPage(auditSource)
 	loginTmpl            = mustPage(loginSource)
 	keysTmpl             = mustPage(keysSource)
@@ -329,6 +331,102 @@ func modelAliasesPage(entries []alias.Entry, errFlash string) string {
 		Error:    errFlash,
 	})
 }
+
+// metricsData is the structured payload for the metrics page: windowed
+// totals with the error rate precomputed, plus the per-model, per-node and
+// daily aggregates.
+type metricsData struct {
+	pageData
+	Summary  audit.Summary
+	ErrorPct float64
+	ByModel  []audit.ModelRow
+	ByNode   []audit.NodeRow
+	Daily    []audit.DailyRow
+}
+
+func metricsPage(summary audit.Summary, byModel []audit.ModelRow, byNode []audit.NodeRow, daily []audit.DailyRow) string {
+	var errPct float64
+	if summary.Requests > 0 {
+		errPct = float64(summary.Errors) / float64(summary.Requests) * 100
+	}
+	return renderPage(metricsTmpl, metricsData{
+		pageData: pageData{Title: "Metrics"},
+		Summary:  summary,
+		ErrorPct: errPct,
+		ByModel:  byModel,
+		ByNode:   byNode,
+		Daily:    daily,
+	})
+}
+
+// metricsPanels renders the metrics cards and tables without page chrome —
+// the fragment the 30s htmx self-poll swaps in. Defined as a separate
+// template embedded in the full page so poll and page stay in sync.
+func metricsPanels(summary audit.Summary, byModel []audit.ModelRow, byNode []audit.NodeRow, daily []audit.DailyRow) string {
+	var b strings.Builder
+	tmpl := template.Must(template.Must(base.Clone()).Parse(metricsPanelsSource))
+	var errPct float64
+	if summary.Requests > 0 {
+		errPct = float64(summary.Errors) / float64(summary.Requests) * 100
+	}
+	if err := tmpl.ExecuteTemplate(&b, "metrics_panels", metricsData{
+		pageData: pageData{Title: "Metrics"},
+		Summary:  summary,
+		ErrorPct: errPct,
+		ByModel:  byModel,
+		ByNode:   byNode,
+		Daily:    daily,
+	}); err != nil {
+		return "admin: render error: " + err.Error()
+	}
+	return b.String()
+}
+
+// metricsPanelsSource is the live region: cards plus the three aggregate
+// tables. The wrapping div carries the 30s poll trigger; outerHTML swap
+// replaces the whole region each tick.
+const metricsPanelsSource = `{{define "metrics_panels"}}
+<div id="metrics-panels" hx-trigger="every 30s" hx-get="/admin/metrics" hx-target="this" hx-swap="outerHTML">
+<div class="metrics">
+<div class="metric"><div class="v">{{.Summary.Requests}}</div><div class="l">Requests (24h)</div></div>
+<div class="metric"><div class="v">{{.Summary.PromptTokens}}</div><div class="l">Prompt tokens (24h)</div></div>
+<div class="metric"><div class="v">{{.Summary.CompletionTokens}}</div><div class="l">Completion tokens (24h)</div></div>
+<div class="metric"><div class="v">{{printf "%.1f%%" .ErrorPct}}</div><div class="l">Error rate (24h)</div></div>
+</div>
+<h2>By model (24h)</h2>
+<table><thead><tr><th>Model</th><th>Requests</th><th>Errors</th><th>Prompt tok</th><th>Completion tok</th><th>Avg TTFT (ms)</th><th>Avg (ms)</th><th>Max (ms)</th><th>Tokens/s</th></tr></thead><tbody>
+{{- if not .ByModel}}
+<tr><td colspan="9" class="muted">No requests recorded in this window.</td></tr>
+{{- end}}
+{{range .ByModel}}
+<tr><td>{{.Model}}</td><td>{{.Requests}}</td><td>{{.Errors}}</td><td>{{.PromptTokens}}</td><td>{{.CompletionTokens}}</td><td>{{printf "%.0f" .AvgTTFTMs}}</td><td>{{printf "%.0f" .AvgDurationMs}}</td><td>{{.MaxDurationMs}}</td><td>{{printf "%.1f" .RealizedTPS}}</td></tr>
+{{- end}}
+</tbody></table>
+<h2>By node (24h)</h2>
+<table><thead><tr><th>Node</th><th>Requests</th><th>Errors</th><th>Prompt tok</th><th>Completion tok</th><th>Avg TTFT (ms)</th><th>Avg (ms)</th><th>Max (ms)</th><th>Tokens/s</th></tr></thead><tbody>
+{{- if not .ByNode}}
+<tr><td colspan="9" class="muted">No requests recorded in this window.</td></tr>
+{{- end}}
+{{range .ByNode}}
+<tr><td>{{.Node | orDash}}</td><td>{{.Requests}}</td><td>{{.Errors}}</td><td>{{.PromptTokens}}</td><td>{{.CompletionTokens}}</td><td>{{printf "%.0f" .AvgTTFTMs}}</td><td>{{printf "%.0f" .AvgDurationMs}}</td><td>{{.MaxDurationMs}}</td><td>{{printf "%.1f" .RealizedTPS}}</td></tr>
+{{- end}}
+</tbody></table>
+<h2>Daily volume (14 days)</h2>
+<table><thead><tr><th>Day (UTC)</th><th>Requests</th><th>Errors</th><th>Prompt tok</th><th>Completion tok</th></tr></thead><tbody>
+{{- if not .Daily}}
+<tr><td colspan="5" class="muted">No requests recorded yet.</td></tr>
+{{- end}}
+{{range .Daily}}
+<tr><td>{{.Day}}</td><td>{{.Requests}}</td><td>{{.Errors}}</td><td>{{.PromptTokens}}</td><td>{{.CompletionTokens}}</td></tr>
+{{- end}}
+</tbody></table>
+</div>
+{{end}}`
+
+const metricsSource = `{{define "content"}}
+<h1>Usage metrics</h1>
+{{template "metrics_panels" .}}
+{{end}}` + metricsPanelsSource
 
 // auditData is the structured payload for the audit page: recent request
 // audit log entries plus recent admin auth events.

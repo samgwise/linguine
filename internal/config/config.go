@@ -64,6 +64,17 @@ type AdminConfig struct {
 	TrustProxy bool `toml:"trust_proxy"`
 }
 
+// AuditConfig controls the request audit log's retention. The same window
+// applies to both audit tables (request history and admin auth events).
+type AuditConfig struct {
+	// RetentionDays is how long audit rows are kept before the background
+	// pruner deletes them. 0 keeps history forever (the table grows
+	// unbounded — operators should only disable pruning deliberately).
+	RetentionDays int `toml:"retention_days"`
+	// PruneInterval is how often the pruner runs.
+	PruneInterval Duration `toml:"prune_interval"`
+}
+
 // RouterConfig is the central router's configuration.
 type RouterConfig struct {
 	HTTP   HTTPConfig   `toml:"http"`
@@ -71,6 +82,7 @@ type RouterConfig struct {
 	Signer SignerConfig `toml:"signer"`
 	NNG    NNGConfig    `toml:"nng"`
 	Admin  AdminConfig  `toml:"admin"`
+	Audit  AuditConfig  `toml:"audit"`
 }
 
 func defaultRouterConfig() *RouterConfig {
@@ -97,6 +109,11 @@ func defaultRouterConfig() *RouterConfig {
 			Listen:            "127.0.0.1:8444",
 			SessionSecretPath: "linguine-admin.key",
 		},
+		Audit: AuditConfig{
+			// Keep a month of usage history by default, pruning hourly.
+			RetentionDays: 30,
+			PruneInterval: Duration(1 * time.Hour),
+		},
 	}
 }
 
@@ -117,6 +134,12 @@ func LoadRouter(path string) (*RouterConfig, error) {
 
 // Validate checks required fields and TLS material consistency.
 func (c *RouterConfig) Validate() error {
+	if c.Audit.RetentionDays < 0 {
+		return errors.New("config: audit.retention_days must not be negative (0 keeps history forever)")
+	}
+	if c.Audit.PruneInterval < 0 {
+		return errors.New("config: audit.prune_interval must not be negative")
+	}
 	if c.HTTP.TLS.Enabled {
 		if c.HTTP.TLS.CertFile == "" || c.HTTP.TLS.KeyFile == "" {
 			return errors.New("config: http.tls.enabled requires cert_file and key_file")
@@ -156,6 +179,8 @@ func applyRouterEnv(c *RouterConfig) {
 	envStr("LINGUINE_ROUTER_ADMIN_LISTEN", &c.Admin.Listen)
 	envStr("LINGUINE_ROUTER_ADMIN_SESSION_SECRET_PATH", &c.Admin.SessionSecretPath)
 	envBool("LINGUINE_ROUTER_ADMIN_TRUST_PROXY", &c.Admin.TrustProxy)
+	envInt("LINGUINE_ROUTER_AUDIT_RETENTION_DAYS", &c.Audit.RetentionDays)
+	envDuration("LINGUINE_ROUTER_AUDIT_PRUNE_INTERVAL", &c.Audit.PruneInterval)
 }
 
 // WorkerRouterConfig is the worker's view of the central router.

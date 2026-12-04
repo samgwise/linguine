@@ -39,6 +39,13 @@ func TestAdminCreateAliasRequiresFlags(t *testing.T) {
 	}
 }
 
+// tomlPath escapes a filesystem path for embedding in a TOML basic string:
+// backslashes are escape characters there, so a Windows path (C:\Users\…)
+// must have each doubled or the parser reads \U as a unicode escape.
+func tomlPath(p string) string {
+	return strings.ReplaceAll(p, `\`, `\\`)
+}
+
 // TestAdminAliasLifecycle drives create/list/remove against a temporary
 // database and checks the mapping appears, round-trips, and disappears.
 func TestAdminAliasLifecycle(t *testing.T) {
@@ -52,7 +59,7 @@ func TestAdminAliasLifecycle(t *testing.T) {
 		t.Fatalf("close store: %v", err)
 	}
 	configPath := filepath.Join(dir, "router.toml")
-	if err := os.WriteFile(configPath, []byte("[db]\npath = \""+dbPath+"\"\n"), 0o600); err != nil {
+	if err := os.WriteFile(configPath, []byte("[db]\npath = \""+tomlPath(dbPath)+"\"\n"), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 
@@ -99,7 +106,7 @@ func TestAdminRevokeEnrollmentRevokesToken(t *testing.T) {
 	}
 
 	configPath := filepath.Join(dir, "router.toml")
-	if err := os.WriteFile(configPath, []byte("[db]\npath = \""+dbPath+"\"\n"), 0o600); err != nil {
+	if err := os.WriteFile(configPath, []byte("[db]\npath = \""+tomlPath(dbPath)+"\"\n"), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 

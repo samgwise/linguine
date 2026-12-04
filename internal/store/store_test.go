@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"io/fs"
 	"path/filepath"
 	"sort"
 	"testing"
@@ -85,7 +86,18 @@ func TestMigrationsSetWALMode(t *testing.T) {
 
 func TestMigrationsIdempotent(t *testing.T) {
 	// Re-opening an already-migrated database must not error and must not
-	// re-apply or duplicate migrations.
+	// re-apply or duplicate migrations. The expected count is the number of
+	// embedded migration files, so adding a migration never breaks this test.
+	entries, err := fs.ReadDir(migrationFS, "migrations")
+	if err != nil {
+		t.Fatalf("read migrations dir: %v", err)
+	}
+	want := 0
+	for _, e := range entries {
+		if !e.IsDir() {
+			want++
+		}
+	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "linguine-idempotent.db")
 
@@ -98,8 +110,8 @@ func TestMigrationsIdempotent(t *testing.T) {
 		`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count after first open: %v", err)
 	}
-	if count != 7 {
-		t.Fatalf("migration count after first open: got %d, want 7", count)
+	if count != want {
+		t.Fatalf("migration count after first open: got %d, want %d", count, want)
 	}
 	if err := first.Close(); err != nil {
 		t.Fatalf("first Close: %v", err)
@@ -114,8 +126,8 @@ func TestMigrationsIdempotent(t *testing.T) {
 		`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count after second open: %v", err)
 	}
-	if count != 7 {
-		t.Errorf("migration count after second open: got %d, want 7 (re-applied)", count)
+	if count != want {
+		t.Errorf("migration count after second open: got %d, want %d (re-applied)", count, want)
 	}
 }
 
