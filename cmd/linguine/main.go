@@ -26,6 +26,7 @@ import (
 	"syscall"
 
 	adminpkg "github.com/samgw/linguine/internal/admin"
+	"github.com/samgw/linguine/internal/alias"
 	"github.com/samgw/linguine/internal/audit"
 	"github.com/samgw/linguine/internal/auth"
 	"github.com/samgw/linguine/internal/config"
@@ -78,6 +79,9 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  admin create-enrollment-token  create a worker enrollment token")
 	fmt.Fprintln(os.Stderr, "  admin revoke-key               revoke an API key by id")
 	fmt.Fprintln(os.Stderr, "  admin revoke-enrollment-token  revoke a worker enrollment token by id")
+	fmt.Fprintln(os.Stderr, "  admin create-alias             alias a public model name to an advertised model")
+	fmt.Fprintln(os.Stderr, "  admin remove-alias             remove a model alias")
+	fmt.Fprintln(os.Stderr, "  admin list-aliases             list all model aliases")
 	fmt.Fprintln(os.Stderr, "  version                        print the build version")
 }
 
@@ -103,6 +107,11 @@ func serve(configPath string) error {
 		return fmt.Errorf("open store: %w", err)
 	}
 	defer st.Close()
+
+	aliases, err := alias.NewRepo(st.DB())
+	if err != nil {
+		return fmt.Errorf("open alias repo: %w", err)
+	}
 
 	signer, err := auth.LoadOrCreateSigner(cfg.Signer.KeyPath)
 	if err != nil {
@@ -135,6 +144,7 @@ func serve(configPath string) error {
 		Enrollments: auth.NewEnrollmentRepo(st.DB(), signer),
 		Audit:       auditRepo,
 		DB:          st.DB(),
+		Aliases:     aliases,
 		HTTPListen:  cfg.HTTP.Listen,
 		TLS:         cfg.HTTP.TLS,
 	})
@@ -152,6 +162,7 @@ func serve(configPath string) error {
 		Keys:          auth.NewAPIKeyRepo(st.DB()),
 		Enrollments:   auth.NewEnrollmentRepo(st.DB(), signer),
 		Audit:         auditRepo,
+		Aliases:       aliases,
 		Nodes:         srv.NodesSnapshot,
 		Claims:        srv.ClaimsSnapshot,
 		Listen:        cfg.Admin.Listen,
@@ -171,7 +182,7 @@ func serve(configPath string) error {
 
 func admin(configPath string, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("admin requires a subcommand: create-key | create-enrollment-token | revoke-key | revoke-enrollment-token")
+		return fmt.Errorf("admin requires a subcommand: create-key | create-enrollment-token | revoke-key | revoke-enrollment-token | create-alias | remove-alias | list-aliases")
 	}
 	switch args[0] {
 	case "create-key":
@@ -182,9 +193,96 @@ func admin(configPath string, args []string) error {
 		return adminRevokeKey(configPath, args[1:])
 	case "revoke-enrollment-token":
 		return adminRevokeEnrollment(configPath, args[1:])
+	case "create-alias":
+		return adminCreateAlias(configPath, args[1:])
+	case "remove-alias":
+		return adminRemoveAlias(configPath, args[1:])
+	case "list-aliases":
+		return adminListAliases(configPath)
 	default:
 		return fmt.Errorf("unknown admin command %q", args[0])
 	}
+}
+
+// openAliasRepo opens the store and the alias repo over it.
+func openAliasRepo(configPath string) (*store.Store, *alias.Repo, error) {
+	cfg, err := config.LoadRouter(configPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := store.Open(context.Background(), cfg.DB.Path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open store: %w", err)
+	}
+	repo, err := alias.NewRepo(st.DB())
+	if err != nil {
+		_ = st.Close()
+		return nil, nil, err
+	}
+	return st, repo, nil
+}
+
+func adminCreateAlias(configPath string, args []string) error {
+	fs := flag.NewFlagSet("admin create-alias", flag.ExitOnError)
+	aliasName := fs.String("alias", "", "public model name clients call (letters, digits, dots, underscores, dashes)")
+	model := fs.String("model", "", "the advertised model name the alias resolves to (e.g. the engine-reported path)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *aliasName == "" || *model == "" {
+		return fmt.Errorf("--alias and --model are required")
+	}
+	st, repo, err := openAliasRepo(configPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := repo.Create(context.Background(), *aliasName, *model); err != nil {
+		return err
+	}
+	fmt.Printf("Alias created: %s -> %s\n", *aliasName, *model)
+	return nil
+}
+
+func adminRemoveAlias(configPath string, args []string) error {
+	fs := flag.NewFlagSet("admin remove-alias", flag.ExitOnError)
+	aliasName := fs.String("alias", "", "the alias to remove")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *aliasName == "" {
+		return fmt.Errorf("--alias is required")
+	}
+	st, repo, err := openAliasRepo(configPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := repo.Remove(context.Background(), *aliasName); err != nil {
+		return err
+	}
+	fmt.Printf("Alias %s removed.\n", *aliasName)
+	return nil
+}
+
+func adminListAliases(configPath string) error {
+	st, repo, err := openAliasRepo(configPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	entries, err := repo.List(context.Background())
+	if err != nil {
+		return err
+	}
+	if len(entries) == 0 {
+		fmt.Println("No model aliases defined.")
+		return nil
+	}
+	for _, e := range entries {
+		fmt.Printf("%s -> %s\n", e.Alias, e.Model)
+	}
+	return nil
 }
 
 func adminCreateKey(configPath string, args []string) error {

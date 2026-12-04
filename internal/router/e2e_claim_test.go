@@ -16,7 +16,7 @@ import (
 // reason, instead of being invisible while claiming to be connected.
 func TestE2EBadTokenClaimNotRegistered(t *testing.T) {
 	h := setup(t, 0)
-	d, err := worker.NewDaemon(h.nngAddr, "gpu-supernumeraryII", "sk-mesh-wrong-kind-of-token", newTestEngineRegistry("http://127.0.0.1:1/v1/chat/completions"),
+	d, err := worker.NewDaemon(h.nngAddr, "gpu-supernumeraryII", "sk-mesh-wrong-kind-of-token", newTestEngineRegistry(t, "http://127.0.0.1:1/v1/chat/completions"),
 		worker.WithHeartbeatInterval(100*time.Millisecond))
 	if err != nil {
 		t.Fatalf("new daemon: %v", err)
@@ -67,7 +67,7 @@ func TestE2EGoodTokenRegistersOnline(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create enrollment: %v", err)
 	}
-	d, err := worker.NewDaemon(h.nngAddr, "gpu-supernumeraryII", token, newTestEngineRegistry(stub.URL),
+	d, err := worker.NewDaemon(h.nngAddr, "gpu-supernumeraryII", token, newTestEngineRegistry(t, stub.URL),
 		worker.WithHeartbeatInterval(100*time.Millisecond))
 	if err != nil {
 		t.Fatalf("new daemon: %v", err)

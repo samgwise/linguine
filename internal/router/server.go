@@ -21,6 +21,7 @@ import (
 	"github.com/google/uuid"
 	"go.nanomsg.org/mangos/v3"
 
+	"github.com/samgw/linguine/internal/alias"
 	"github.com/samgw/linguine/internal/audit"
 	"github.com/samgw/linguine/internal/auth"
 	"github.com/samgw/linguine/internal/config"
@@ -49,6 +50,7 @@ type Deps struct {
 	Enrollments *auth.EnrollmentRepo
 	Audit       *audit.Repo
 	DB          *sql.DB
+	Aliases     *alias.Repo // nil disables alias resolution (tests)
 	HTTPListen  string
 	TLS         config.TLSFiles
 	StaleAfter  time.Duration // 0 uses the default (nodeStaleAfter)
@@ -69,6 +71,7 @@ type Server struct {
 	enrollments *auth.EnrollmentRepo
 	audit       *audit.Repo
 	db          *sql.DB
+	aliases     *alias.Repo
 	nodes       *nodeRegistry
 	sessions    sync.Map // reqID -> chan *protocol.Frame
 	app         *fiber.App
@@ -112,6 +115,7 @@ func New(deps Deps) *Server {
 		enrollments:       deps.Enrollments,
 		audit:             deps.Audit,
 		db:                deps.DB,
+		aliases:           deps.Aliases,
 		nodes:             newNodeRegistry(stale, deps.DB),
 		app:               app,
 		httpListen:        deps.HTTPListen,
@@ -167,25 +171,13 @@ func (s *Server) handleModels(c fiber.Ctx) error {
 	}
 	data := make([]modelEntry, 0)
 	seen := make(map[string]bool)
-	add := func(name, owner string, learned time.Time) {
-		if name == "" || seen[name] {
-			return
-		}
-		seen[name] = true
-		data = append(data, modelEntry{
-			ID:      name,
-			Object:  "model",
-			Created: learned.Unix(),
-			OwnedBy: owner,
-		})
-	}
 	now := time.Now()
 	for _, e := range s.nodes.snapshot() {
 		if now.Sub(e.lastSeen) > s.nodes.staleAfter {
 			continue
 		}
 		for _, m := range e.catalog {
-			add(m.Name, m.Provider, e.lastSeen)
+			s.addPublicModel(&data, &seen, m.Name, m.Provider, e.lastSeen)
 		}
 		for _, r := range e.resources {
 			owner := r.Provider
@@ -193,11 +185,43 @@ func (s *Server) handleModels(c fiber.Ctx) error {
 				owner = r.Name
 			}
 			for _, m := range r.Models {
-				add(m, owner, e.lastSeen)
+				s.addPublicModel(&data, &seen, m, owner, e.lastSeen)
 			}
 		}
 	}
 	return c.JSON(modelsList{Object: "list", Data: data})
+}
+
+// addPublicModel appends one model to the /v1/models response under its
+// public name: an alias when the model is aliased (the raw target — e.g. a
+// filesystem path — stays internal), otherwise the name as advertised. A
+// raw worker claim of an alias name itself is suppressed: alias names are
+// operator-reserved, and such a claim must not appear public or shadow the
+// mapping.
+func (s *Server) addPublicModel(data *[]modelEntry, seen *map[string]bool, name, owner string, learned time.Time) {
+	if name == "" || (*seen)[name] {
+		return
+	}
+	public := name
+	if s.aliases != nil {
+		if s.aliases.IsReserved(name) {
+			return // reserved public name; the target lists under the alias
+		}
+		if aliased, ok := s.aliases.PublicName(name); ok {
+			public = aliased
+		}
+	}
+	if (*seen)[public] {
+		return
+	}
+	(*seen)[name] = true
+	(*seen)[public] = true
+	*data = append(*data, modelEntry{
+		ID:      public,
+		Object:  "model",
+		Created: learned.Unix(),
+		OwnedBy: owner,
+	})
 }
 
 // Start runs the NNG receive loop, the heartbeat consumer, the offline
@@ -456,6 +480,18 @@ func (s *Server) handleIngress(path string) func(fiber.Ctx) error {
 		body := c.Body()
 		contentType := c.Get(fiber.HeaderContentType)
 		model := protocol.RequestModel(path, contentType, body)
+		// Alias resolution happens before node selection: the client names
+		// the public alias, the engine sees the real model. JSON bodies are
+		// rewritten (the worker's engine selection then also sees the real
+		// name); multipart forms route by the target but forward unchanged.
+		// Because the body now names the target, alias requests can only ever
+		// route to nodes claiming the target — a worker claiming the public
+		// alias name itself cannot shadow the mapping.
+		modelRequested := model
+		if target, aliased := s.aliases.Lookup(model); aliased {
+			model = target
+			body = protocol.RewriteModel(body, target)
+		}
 		node, ok := s.nodes.selectNodeForModel(model)
 		if !ok {
 			// A targeted request that no node claims gets a specific message so
@@ -477,7 +513,7 @@ func (s *Server) handleIngress(path string) func(fiber.Ctx) error {
 		ac := auditContext{
 			apiKeyID:    ak.ID,
 			nodeID:      node.id,
-			modelReq:    model,
+			modelReq:    modelRequested,
 			modelServed: node.activeModel,
 			start:       time.Now(),
 			streamed:    isStream(body),

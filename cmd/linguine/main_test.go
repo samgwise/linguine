@@ -25,6 +25,60 @@ func TestAdminRevokeEnrollmentRequiresID(t *testing.T) {
 	}
 }
 
+// The flag checks run before any store is opened, so these never touch a
+// database.
+func TestAdminCreateAliasRequiresFlags(t *testing.T) {
+	if err := adminCreateAlias("", []string{}); err == nil {
+		t.Error("create-alias without flags should error (--alias and --model are required)")
+	}
+	if err := adminCreateAlias("", []string{"--alias", "qwen"}); err == nil {
+		t.Error("create-alias without --model should error")
+	}
+	if err := adminRemoveAlias("", []string{}); err == nil {
+		t.Error("remove-alias without --alias should error")
+	}
+}
+
+// TestAdminAliasLifecycle drives create/list/remove against a temporary
+// database and checks the mapping appears, round-trips, and disappears.
+func TestAdminAliasLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "cli-alias.db")
+	st, err := store.Open(context.Background(), dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close store: %v", err)
+	}
+	configPath := filepath.Join(dir, "router.toml")
+	if err := os.WriteFile(configPath, []byte("[db]\npath = \""+dbPath+"\"\n"), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	if err := adminCreateAlias(configPath, []string{"--alias", "qwen-flash", "--model", "/models/qwen"}); err != nil {
+		t.Fatalf("create-alias: %v", err)
+	}
+	// A duplicate errors loudly...
+	if err := adminCreateAlias(configPath, []string{"--alias", "qwen-flash", "--model", "/other"}); err == nil {
+		t.Error("duplicate create-alias should error")
+	}
+	// ...an invalid alias charset too...
+	if err := adminCreateAlias(configPath, []string{"--alias", "/models/qwen", "--model", "x"}); err == nil {
+		t.Error("path-like alias should error")
+	}
+	// ...and list shows the mapping.
+	if err := adminListAliases(configPath); err != nil {
+		t.Fatalf("list-aliases: %v", err)
+	}
+	if err := adminRemoveAlias(configPath, []string{"--alias", "qwen-flash"}); err != nil {
+		t.Fatalf("remove-alias: %v", err)
+	}
+	if err := adminRemoveAlias(configPath, []string{"--alias", "qwen-flash"}); err == nil {
+		t.Error("removing a removed alias should error")
+	}
+}
+
 // TestAdminRevokeEnrollmentRevokesToken drives the CLI against a temporary
 // database and checks the token's row is flipped to revoked — and that an
 // unknown id errors rather than pretending to succeed.

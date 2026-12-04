@@ -281,6 +281,38 @@ online worker's advertised catalog — hot models first, then
 demand-activatable capabilities a request would cold-start — deduplicated
 by name, with `owned_by` naming the claiming engine or resource.
 
+### Model aliases
+
+Engines like llama-server expose models by their filesystem path, which
+makes callers spell out long names and leaks the operator's layout to
+clients. An alias is an operator-owned public name for a model:
+
+```sh
+linguine admin create-alias \
+  --alias qwen-flash \
+  --model /Users/mluser/models/Qwen3.8-Flash-Next-4bit
+linguine admin list-aliases
+linguine admin remove-alias --alias qwen-flash
+```
+
+Aliases are also managed on the dashboard's **Aliases** page. When a model
+is aliased, clients call it by the short name — the router rewrites the
+dispatch so the engine still receives the real name — and `/v1/models`
+lists it under the alias only, keeping the raw path internal (the dashboard
+shows the mapping, so every public name stays inspectable).
+
+Alias names are **reserved**: requests for an alias only ever route to
+nodes serving the model behind it, so a worker cannot shadow the mapping
+or intercept alias traffic by advertising the public name itself (such raw
+claims are suppressed from the public listing too). What an alias cannot
+protect against is a trusted worker lying about its target — enrollment is
+the trust gate, and each node's raw claimed catalog is visible on the
+dashboard for review.
+
+Multipart audio forms route by the resolved target but are forwarded
+byte-identical (transcription endpoints ignore or tolerate the model
+field); responses keep the engine's canonical model name.
+
 Audio works the same way: `POST /v1/audio/transcriptions` (OpenAI multipart
 form) is routed to a node whose catalog claims the form's `model` — pin the
 model names on your whisper.cpp engine with `serves` — and proxied to that

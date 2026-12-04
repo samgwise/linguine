@@ -46,7 +46,7 @@ func (h *testHarness) startMarkerDaemon(t *testing.T, nodeID, engineURL string) 
 	if err != nil {
 		t.Fatalf("create enrollment: %v", err)
 	}
-	d, err := worker.NewDaemon(h.nngAddr, nodeID, token, newTestEngineRegistry(engineURL),
+	d, err := worker.NewDaemon(h.nngAddr, nodeID, token, newTestEngineRegistry(t, engineURL),
 		worker.WithHeartbeatInterval(100*time.Millisecond))
 	if err != nil {
 		t.Fatalf("new daemon: %v", err)

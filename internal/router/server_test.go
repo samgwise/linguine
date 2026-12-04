@@ -14,6 +14,7 @@ import (
 
 	"github.com/samgw/linguine/internal/audit"
 	"github.com/samgw/linguine/internal/auth"
+	"github.com/samgw/linguine/internal/catalog"
 	"github.com/samgw/linguine/internal/config"
 	"github.com/samgw/linguine/internal/engine"
 	"github.com/samgw/linguine/internal/mesh"
@@ -96,9 +97,25 @@ func setupWithOptions(t *testing.T, staleAfter time.Duration, configure func(*De
 	}
 }
 
-// newTestEngineRegistry wraps a single engine for the common one-engine daemon.
-func newTestEngineRegistry(engineURL string) *worker.EngineRegistry {
-	return worker.NewEngineRegistry(worker.RegisteredEngine{Name: "default", Engine: engine.NewProxyEngine(engineURL)})
+// newTestEngineRegistry wraps a single engine for the common one-engine
+// daemon. The engine gets a real catalog probe so targeted-model routing is
+// exercised end to end: stubs whose /v1/models yields nothing keep empty
+// catalogs (heartbeats unchanged), while a models-aware stub advertises its
+// models exactly like a real engine. The probe's lifetime is tied to the
+// test — a probe left running against a stub that hangs would keep a
+// connection active and deadlock the stub's cleanup.
+func newTestEngineRegistry(t *testing.T, engineURL string) *worker.EngineRegistry {
+	t.Helper()
+	baseURL := strings.TrimSuffix(engineURL, "/v1/chat/completions")
+	probe := catalog.NewProbe(baseURL)
+	probeCtx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go probe.Run(probeCtx)
+	return worker.NewEngineRegistry(worker.RegisteredEngine{
+		Name:   "default",
+		Engine: engine.NewProxyEngine(engineURL),
+		Probe:  probe,
+	})
 }
 
 // startDaemon enrolls a worker, points it at the stub engine URL, and runs it
@@ -109,7 +126,7 @@ func (h *testHarness) startDaemon(t *testing.T, engineURL string) *worker.Daemon
 	if err != nil {
 		t.Fatalf("create enrollment: %v", err)
 	}
-	d, err := worker.NewDaemon(h.nngAddr, "node-test", token, newTestEngineRegistry(engineURL),
+	d, err := worker.NewDaemon(h.nngAddr, "node-test", token, newTestEngineRegistry(t, engineURL),
 		worker.WithHeartbeatInterval(200*time.Millisecond))
 	if err != nil {
 		t.Fatalf("new daemon: %v", err)

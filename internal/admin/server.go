@@ -8,6 +8,7 @@
 package admin
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/gofiber/fiber/v3"
 
+	"github.com/samgw/linguine/internal/alias"
 	"github.com/samgw/linguine/internal/audit"
 	"github.com/samgw/linguine/internal/auth"
 	"github.com/samgw/linguine/internal/fleet"
@@ -57,6 +59,9 @@ const (
 type Deps struct {
 	Keys  *auth.APIKeyRepo
 	Audit *audit.Repo
+	// Aliases, when set, enables the model aliases page for managing the
+	// router's public model names.
+	Aliases *alias.Repo
 	// Enrollments, when set, enables the worker-keys page for minting and
 	// revoking worker enrolment tokens from the dashboard.
 	Enrollments *auth.EnrollmentRepo
@@ -78,6 +83,7 @@ type Server struct {
 	keys          *auth.APIKeyRepo
 	enrollments   *auth.EnrollmentRepo
 	audit         *audit.Repo
+	aliases       *alias.Repo
 	nodes         func() []fleet.NodeView
 	claims        func() []fleet.NodeView
 	app           *fiber.App
@@ -109,6 +115,7 @@ func New(deps Deps) *Server {
 		keys:          deps.Keys,
 		enrollments:   deps.Enrollments,
 		audit:         deps.Audit,
+		aliases:       deps.Aliases,
 		nodes:         deps.Nodes,
 		claims:        deps.Claims,
 		listen:        deps.Listen,
@@ -153,6 +160,9 @@ func (s *Server) registerRoutes() {
 	s.app.Post("/admin/users", s.usersCreate)
 	s.app.Get("/admin/users/created", s.usersCreatedPage)
 	s.app.Post("/admin/users/:id/revoke", s.usersRevoke)
+	s.app.Get("/admin/aliases", s.aliasesPage)
+	s.app.Post("/admin/aliases", s.aliasesCreate)
+	s.app.Post("/admin/aliases/:alias/remove", s.aliasesRemove)
 }
 
 // cspHeader sets a strict Content-Security-Policy on admin pages. htmx is
@@ -511,6 +521,82 @@ func (s *Server) usersRevoke(c fiber.Ctx) error {
 		StatusCode: fiber.StatusOK,
 	})
 	return c.Redirect().Status(fiber.StatusSeeOther).To("/admin/users")
+}
+
+// aliasesPage renders the model aliases page: the operator-owned public
+// names clients call, mapped to the advertised model names behind them. A
+// nil repo (unit tests) renders an empty list.
+func (s *Server) aliasesPage(c fiber.Ctx) error {
+	var entries []alias.Entry
+	if s.aliases != nil {
+		var err error
+		if entries, err = s.aliases.List(c.Context()); err != nil {
+			return c.Status(fiber.StatusInternalServerError).SendString("alias list query failed")
+		}
+	}
+	return c.Type("html").SendString(modelAliasesPage(entries, c.Query("error", "")))
+}
+
+// aliasesCreate defines a public model name. The alias repo validates the
+// charset and duplicates; its error is shown as a flash so the operator can
+// correct the form.
+func (s *Server) aliasesCreate(c fiber.Ctx) error {
+	if s.aliases == nil {
+		return c.Status(fiber.StatusInternalServerError).SendString("aliases unavailable")
+	}
+	aliasName := strings.TrimSpace(c.FormValue("alias"))
+	model := strings.TrimSpace(c.FormValue("model"))
+	if aliasName == "" || model == "" {
+		return c.Redirect().Status(fiber.StatusSeeOther).To("/admin/aliases?error=" + url.QueryEscape("alias and model are required"))
+	}
+	if err := s.aliases.Create(c.Context(), aliasName, model); err != nil {
+		return c.Redirect().Status(fiber.StatusSeeOther).To("/admin/aliases?error=" + url.QueryEscape(err.Error()))
+	}
+	// NB: the mapping goes in Detail — APIKeyID is a real foreign key to
+	// api_keys, which an alias is not.
+	_ = s.audit.RecordAdminEvent(audit.AdminEvent{
+		Event:      "alias_created",
+		Detail:     aliasName + " -> " + model,
+		RemoteIP:   c.IP(),
+		StatusCode: fiber.StatusOK,
+	})
+	return c.Redirect().Status(fiber.StatusSeeOther).To("/admin/aliases")
+}
+
+// aliasesRemove deletes a model alias. Existing in-flight requests keep
+// working (resolution is per request); the next client call using the alias
+// answers 503 no-worker until the operator redefines it.
+func (s *Server) aliasesRemove(c fiber.Ctx) error {
+	if s.aliases == nil {
+		return c.Status(fiber.StatusInternalServerError).SendString("aliases unavailable")
+	}
+	aliasName := c.Params("alias")
+	detail := aliasName
+	for _, e := range mustListAliases(s) {
+		if e.Alias == aliasName {
+			detail = e.Alias + " -> " + e.Model
+		}
+	}
+	if err := s.aliases.Remove(c.Context(), aliasName); err != nil {
+		return c.Redirect().Status(fiber.StatusSeeOther).To("/admin/aliases?error=" + url.QueryEscape("no such alias"))
+	}
+	_ = s.audit.RecordAdminEvent(audit.AdminEvent{
+		Event:      "alias_removed",
+		Detail:     detail,
+		RemoteIP:   c.IP(),
+		StatusCode: fiber.StatusOK,
+	})
+	return c.Redirect().Status(fiber.StatusSeeOther).To("/admin/aliases")
+}
+
+// mustListAliases lists aliases or returns nil (best-effort, for the audit
+// detail only).
+func mustListAliases(s *Server) []alias.Entry {
+	entries, err := s.aliases.List(context.Background())
+	if err != nil {
+		return nil
+	}
+	return entries
 }
 
 // workerKeysPage renders the worker enrolment token management page: a mint

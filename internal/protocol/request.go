@@ -74,3 +74,26 @@ func RequestModel(path, contentType string, body []byte) string {
 	}
 	return ParseModel(body)
 }
+
+// RewriteModel replaces the "model" field of an OpenAI-style JSON request
+// body, returning the rewritten body. Used by the router's alias resolution:
+// the client names the alias, the engine sees the real model. Bodies that
+// are not valid JSON (multipart audio forms) are returned byte-identical —
+// they are routed by the resolved model but never reformatted. A failure to
+// re-encode also returns the original body: an unrewritten body is better
+// than a dropped request.
+func RewriteModel(body []byte, model string) []byte {
+	if model == "" || len(body) == 0 || !json.Valid(body) {
+		return body
+	}
+	var v map[string]any
+	if err := json.Unmarshal(body, &v); err != nil {
+		return body
+	}
+	v["model"] = model
+	out, err := json.Marshal(v)
+	if err != nil {
+		return body
+	}
+	return out
+}

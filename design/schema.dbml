@@ -78,6 +78,23 @@ Table node_model_catalogs {
 }
 
 // ----------------------------------------------------------------------------
+// Model aliases
+// ----------------------------------------------------------------------------
+
+Table model_aliases {
+  alias      text [pk, not null, note: 'Public name clients call; charset [A-Za-z0-9._-] so it can never collide with a path']
+  model      text [not null, note: 'The advertised model name the alias resolves to (e.g. an engine-reported filesystem path)']
+  created_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+  updated_at datetime [not null, default: `CURRENT_TIMESTAMP`]
+
+  indexes {
+    (model)
+  }
+
+  Note: 'Operator-owned (CLI + dashboard) mapping from a public model name to the advertised name behind it. The router rewrites dispatch bodies from alias to target before node selection, so routing, worker engine selection and the engine all see the real name; /v1/models answers aliased models under their public name. Alias names are reserved: requests for an alias route only to nodes claiming the target, and raw worker claims of an alias name are suppressed from the public listing. No FK — the target is an advertised name, not a table row.'
+}
+
+// ----------------------------------------------------------------------------
 // Request audit & usage metrics
 // ----------------------------------------------------------------------------
 
@@ -101,7 +118,7 @@ Table request_audit_logs {
 
 Table admin_audit_logs {
   id          integer [pk, increment]
-  event       text [not null, note: 'Enum: login_failed, login_throttled, login_ok, key_created, key_revoked, enrollment_created, enrollment_revoked, admin_user_created, admin_user_revoked']
+  event       text [not null, note: 'Enum: login_failed, login_throttled, login_ok, key_created, key_revoked, enrollment_created, enrollment_revoked, admin_user_created, admin_user_revoked, alias_created, alias_removed']
   api_key_id  text [ref: > api_keys.id, note: 'Nullable; the key id when identifiable']
   detail      text [note: 'Nullable; event-specific context (e.g. worker enrolment token id + node name, whose ids are not API keys)']
   remote_ip   text [note: 'Source IP of the attempt']

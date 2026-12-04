@@ -40,7 +40,7 @@ CREATE INDEX i ON t(id);`
 
 func TestMigrationsCreateExpectedTables(t *testing.T) {
 	s := openTestStore(t)
-	want := []string{"admin_audit_logs", "api_keys", "node_enrollment_tokens", "node_model_catalogs", "nodes", "request_audit_logs", "schema_migrations"}
+	want := []string{"admin_audit_logs", "api_keys", "model_aliases", "node_enrollment_tokens", "node_model_catalogs", "nodes", "request_audit_logs", "schema_migrations"}
 
 	rows, err := s.DB().QueryContext(context.Background(),
 		`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`)
@@ -98,8 +98,8 @@ func TestMigrationsIdempotent(t *testing.T) {
 		`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count after first open: %v", err)
 	}
-	if count != 6 {
-		t.Fatalf("migration count after first open: got %d, want 6", count)
+	if count != 7 {
+		t.Fatalf("migration count after first open: got %d, want 7", count)
 	}
 	if err := first.Close(); err != nil {
 		t.Fatalf("first Close: %v", err)
@@ -114,8 +114,8 @@ func TestMigrationsIdempotent(t *testing.T) {
 		`SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count after second open: %v", err)
 	}
-	if count != 6 {
-		t.Errorf("migration count after second open: got %d, want 6 (re-applied)", count)
+	if count != 7 {
+		t.Errorf("migration count after second open: got %d, want 7 (re-applied)", count)
 	}
 }
 
@@ -131,6 +131,7 @@ func TestMigrationsExpectedColumns(t *testing.T) {
 		{"node_model_catalogs", []string{"id", "node_id", "model_name", "provider", "file_size_bytes", "last_scanned_at", "resource", "state"}},
 		{"request_audit_logs", []string{"id", "api_key_id", "node_id", "model_requested", "model_served", "prompt_tokens", "completion_tokens", "ttft_ms", "total_duration_ms", "was_streamed", "was_model_swapped", "status_code", "created_at"}},
 		{"admin_audit_logs", []string{"id", "event", "api_key_id", "detail", "remote_ip", "status_code", "created_at"}},
+		{"model_aliases", []string{"alias", "model", "created_at", "updated_at"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.table, func(t *testing.T) {

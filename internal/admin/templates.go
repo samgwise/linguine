@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/samgw/linguine/internal/alias"
 	"github.com/samgw/linguine/internal/audit"
 	"github.com/samgw/linguine/internal/auth"
 	"github.com/samgw/linguine/internal/fleet"
@@ -110,6 +111,7 @@ a { color: #0969da; }
 <a href="/admin/audit">Audit log</a>
 <a href="/admin/keys">API keys</a>
 <a href="/admin/users">Admin users</a>
+<a href="/admin/aliases">Aliases</a>
 <a href="/admin/worker-keys">Worker keys</a>
 <form method="post" action="/admin/logout" style="display:inline"><button type="submit" style="background:#636c76">Sign out</button></form>
 </header>
@@ -140,6 +142,7 @@ var (
 	workerKeyCreatedTmpl = mustPage(workerKeyCreatedSource)
 	usersTmpl            = mustPage(usersSource)
 	usersCreatedTmpl     = mustPage(usersCreatedSource)
+	aliasesTmpl          = mustPage(aliasesSource)
 )
 
 func renderPage(tmpl *template.Template, data any) string {
@@ -307,6 +310,23 @@ func adminUserCreatedPage(name, raw string) string {
 		pageData: pageData{Title: "Admin user created"},
 		Name:     name,
 		RawKey:   raw,
+	})
+}
+
+// aliasesData is the structured payload for the model aliases page: the
+// alias → model mappings in creation order, plus an optional error flash
+// (charset rejection, duplicate alias) shown at the top of the page.
+type aliasesData struct {
+	pageData
+	Entries []alias.Entry
+	Error   string
+}
+
+func modelAliasesPage(entries []alias.Entry, errFlash string) string {
+	return renderPage(aliasesTmpl, aliasesData{
+		pageData: pageData{Title: "Model aliases"},
+		Entries:  entries,
+		Error:    errFlash,
 	})
 }
 
@@ -483,6 +503,33 @@ const workerKeysSource = `{{define "content"}}
 {{- end}}
 {{range .Tokens}}
 <tr><td>{{.NodeName}}</td><td><span class="status {{.Status | lower}}">{{.Status}}</span></td><td>{{.CreatedAt | fmtTime}}</td><td>{{if .ExpiresAt.Valid}}{{if never .ExpiresAt.Time}}never{{else}}{{.ExpiresAt.Time | fmtTime}}{{end}}{{else}}—{{end}}</td><td>{{if eq .Status "active"}}<form method="post" action="/admin/worker-keys/{{.ID}}/revoke" style="display:inline;max-width:none"><button type="submit" style="background:#cf222e;padding:4px 10px;font-size:12px">Revoke</button></form>{{end}}</td></tr>
+{{- end}}
+</tbody></table>
+{{end}}`
+
+// aliasesSource is the model aliases page: a create form above the
+// alias → model table. No secret is ever shown (neither side is a
+// credential), so there is no reveal page.
+const aliasesSource = `{{define "content"}}
+{{- if .Error}}
+<div class="error">{{.Error}}</div>
+{{- end}}
+<h1>Model aliases</h1>
+<div class="card">
+<h2>Create an alias</h2>
+<form method="post" action="/admin/aliases">
+<label>Alias <input type="text" name="alias" placeholder="e.g. qwen-flash" required/></label>
+<label>Model <input type="text" name="model" placeholder="e.g. /Users/mluser/models/Qwen3.8-Flash-Next-4bit" required/></label>
+<button type="submit">Create alias</button>
+</form>
+<p class="muted">The alias is the public name clients call (shown on <code>/v1/models</code>); the model is the advertised name behind it — a worker's filesystem path, for example. Alias names are reserved: workers cannot claim them publicly, and requests for an alias only ever route to nodes serving the model behind it.</p>
+</div>
+<table><thead><tr><th>Alias</th><th>Model</th><th>Created</th><th></th></tr></thead><tbody>
+{{- if not .Entries}}
+<tr><td colspan="4" class="muted">No model aliases defined.</td></tr>
+{{- end}}
+{{range .Entries}}
+<tr><td>{{.Alias}}</td><td>{{.Model}}</td><td>{{.CreatedAt | fmtTime}}</td><td><form method="post" action="/admin/aliases/{{.Alias}}/remove" style="display:inline;max-width:none"><button type="submit" style="background:#cf222e;padding:4px 10px;font-size:12px">Remove</button></form></td></tr>
 {{- end}}
 </tbody></table>
 {{end}}`
