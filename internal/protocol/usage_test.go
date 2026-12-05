@@ -52,27 +52,34 @@ func TestInjectStreamUsageSkipsNonStreaming(t *testing.T) {
 	}
 }
 
-func TestParseResponseUsage(t *testing.T) {
-	withUsage := []byte(`{"id":"1","choices":[{"message":{"role":"assistant"}}],"usage":{"prompt_tokens":11,"completion_tokens":22}}`)
-	u, ok := ParseResponseUsage(withUsage)
-	if !ok || u.PromptTokens != 11 || u.CompletionTokens != 22 {
-		t.Errorf("usage parse: got %v ok=%v", u, ok)
+func TestParseResponseMeta(t *testing.T) {
+	withBoth := []byte(`{"id":"1","model":"served-model","choices":[{"message":{"role":"assistant"}}],"usage":{"prompt_tokens":11,"completion_tokens":22}}`)
+	m := ParseResponseMeta(withBoth)
+	if !m.HasUsage || m.Usage.PromptTokens != 11 || m.Usage.CompletionTokens != 22 || m.Model != "served-model" {
+		t.Errorf("meta parse: got %+v", m)
 	}
-	if _, ok := ParseResponseUsage([]byte(`{"id":"1","choices":[]}`)); ok {
-		t.Error("body without usage should not parse")
+	modelOnly := ParseResponseMeta([]byte(`{"id":"1","model":"m","choices":[]}`))
+	if modelOnly.HasUsage || modelOnly.Model != "m" {
+		t.Errorf("model-only parse: got %+v", modelOnly)
 	}
-	if _, ok := ParseResponseUsage([]byte(`not json`)); ok {
-		t.Error("invalid JSON should not parse")
+	if (ParseResponseMeta([]byte(`{"id":"1","choices":[]}`))).HasUsage {
+		t.Error("body without usage should not claim usage")
+	}
+	if (ParseResponseMeta([]byte(`not json`))).HasUsage {
+		t.Error("invalid JSON should not claim usage")
 	}
 }
 
-func TestHarvestSSEUsageDropsInjectedUsageEvent(t *testing.T) {
-	payload := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+func TestHarvestSSEDropsInjectedUsageEvent(t *testing.T) {
+	payload := "data: {\"model\":\"echo\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n" +
 		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":7}}\n\n" +
 		"data: [DONE]\n\n"
-	fwd, usage, found := HarvestSSEUsage([]byte(payload), true)
-	if !found || usage.PromptTokens != 5 || usage.CompletionTokens != 7 {
-		t.Fatalf("usage not harvested: got %v found=%v", usage, found)
+	fwd, meta, foundUsage := HarvestSSE([]byte(payload), true)
+	if !foundUsage || meta.Usage.PromptTokens != 5 || meta.Usage.CompletionTokens != 7 {
+		t.Fatalf("usage not harvested: got %+v foundUsage=%v", meta, foundUsage)
+	}
+	if meta.Model != "echo" {
+		t.Errorf("echoed model not harvested: got %q", meta.Model)
 	}
 	forwarded := string(fwd)
 	if strings.Contains(forwarded, "prompt_tokens") {
@@ -83,22 +90,25 @@ func TestHarvestSSEUsageDropsInjectedUsageEvent(t *testing.T) {
 	}
 }
 
-func TestHarvestSSEUsageForwardsWhenClientOptedIn(t *testing.T) {
+func TestHarvestSSEForwardsWhenClientOptedIn(t *testing.T) {
 	payload := "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\n"
-	fwd, usage, found := HarvestSSEUsage([]byte(payload), false)
-	if !found || usage.PromptTokens != 1 || usage.CompletionTokens != 2 {
-		t.Fatalf("usage not harvested: got %v found=%v", usage, found)
+	fwd, meta, foundUsage := HarvestSSE([]byte(payload), false)
+	if !foundUsage || meta.Usage.PromptTokens != 1 || meta.Usage.CompletionTokens != 2 {
+		t.Fatalf("usage not harvested: got %+v foundUsage=%v", meta, foundUsage)
 	}
 	if string(fwd) != payload {
 		t.Errorf("opted-in usage event must pass through untouched:\n got %q want %q", fwd, payload)
 	}
 }
 
-func TestHarvestSSEUsageWithoutUsageChunk(t *testing.T) {
+func TestHarvestSSEWithoutUsageChunk(t *testing.T) {
 	payload := "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n"
-	fwd, _, found := HarvestSSEUsage([]byte(payload), true)
-	if found {
-		t.Error("no usage chunk should mean nothing harvested")
+	fwd, meta, foundUsage := HarvestSSE([]byte(payload), true)
+	if foundUsage {
+		t.Error("no usage chunk should mean no usage harvested")
+	}
+	if meta.Model != "" {
+		t.Errorf("no model echo should mean no model harvested: got %q", meta.Model)
 	}
 	if string(fwd) != payload {
 		t.Errorf("payload without usage should be forwarded byte-identical:\n got %q", fwd)

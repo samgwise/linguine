@@ -81,17 +81,34 @@ type Usage struct {
 	CompletionTokens int `json:"completion_tokens"`
 }
 
-// ParseResponseUsage extracts the usage object from a buffered OpenAI-style
-// response body. ok is false for bodies without a parseable usage object
-// (plain-text transcription output, error envelopes) — callers record zeros.
-func ParseResponseUsage(body []byte) (Usage, bool) {
+// ResponseMeta is the per-request metadata an engine echoes back with a
+// response: token usage and the model that actually served it. The echoed
+// model is the ground truth for attribution — a node's advertised active
+// model is merely its heartbeat label, which goes stale and says nothing
+// about multi-engine nodes serving several models at once.
+type ResponseMeta struct {
+	Usage    Usage
+	Model    string
+	HasUsage bool
+}
+
+// ParseResponseMeta extracts the model and usage from a buffered
+// OpenAI-style response body. HasUsage is false for bodies without a
+// parseable usage object (plain-text transcription output, error
+// envelopes) — callers record zeros for those.
+func ParseResponseMeta(body []byte) ResponseMeta {
 	var v struct {
+		Model string `json:"model"`
 		Usage *Usage `json:"usage"`
 	}
-	if err := json.Unmarshal(body, &v); err != nil || v.Usage == nil {
-		return Usage{}, false
+	if err := json.Unmarshal(body, &v); err != nil {
+		return ResponseMeta{}
 	}
-	return *v.Usage, true
+	m := ResponseMeta{Model: v.Model}
+	if v.Usage != nil {
+		m.Usage, m.HasUsage = *v.Usage, true
+	}
+	return m
 }
 
 // InjectStreamUsage rewrites a streaming chat request body to request the
@@ -129,46 +146,59 @@ func InjectStreamUsage(body []byte) ([]byte, bool) {
 	return out, true
 }
 
-// HarvestSSEUsage scans one chunk-frame payload (one or more `data: {...}`
-// SSE events) for a usage-only event — the empty-choices chunk engines emit
-// at the end of a stream that requested usage. When dropUsageEvent is set
-// (the router injected the include_usage request the client never made),
-// matching events are removed from the returned payload so the client sees
-// no frame it did not ask for; otherwise the payload is forwarded intact.
-// Either way the harvested counts, if any, are returned.
-func HarvestSSEUsage(payload []byte, dropUsageEvent bool) (forwarded []byte, usage Usage, found bool) {
+// HarvestSSE scans one chunk-frame payload (one or more `data: {...}` SSE
+// events) for the engine's per-request metadata: the usage-only event's
+// token counts and the model echoed on the stream's chunks. When
+// dropUsageEvent is set (the router injected the include_usage request the
+// client never made), usage-only events are removed from the returned
+// payload so the client sees no frame it did not ask for; otherwise the
+// payload is forwarded intact. Either way the harvested metadata, if any,
+// is returned.
+func HarvestSSE(payload []byte, dropUsageEvent bool) (forwarded []byte, meta ResponseMeta, foundUsage bool) {
 	if !bytes.Contains(payload, []byte("data:")) {
-		return payload, usage, false
+		return payload, meta, false
 	}
 	const sep = "\n\n"
 	events := bytes.Split(payload, []byte(sep))
 	kept := make([][]byte, 0, len(events))
 	dropped := false
 	for _, ev := range events {
-		if u, ok := parseUsageOnlyEvent(ev); ok {
-			usage = u
-			found = true
-			if dropUsageEvent {
-				dropped = true
-				continue
+		em, ok := parseSSEEvent(ev)
+		if ok {
+			if em.model != "" && meta.Model == "" {
+				meta.Model = em.model
+			}
+			if em.usage != nil {
+				meta.Usage, meta.HasUsage, foundUsage = *em.usage, true, true
+				if dropUsageEvent && em.usageOnly {
+					dropped = true
+					continue
+				}
 			}
 		}
 		kept = append(kept, ev)
 	}
 	if !dropped {
-		return payload, usage, found
+		return payload, meta, foundUsage
 	}
 	out := bytes.Join(kept, []byte(sep))
 	// Preserve the SSE event terminator the engine's framing carried.
 	if len(out) > 0 && !bytes.HasSuffix(out, []byte(sep)) {
 		out = append(out, []byte(sep)...)
 	}
-	return out, usage, found
+	return out, meta, foundUsage
 }
 
-// parseUsageOnlyEvent reports whether one SSE event's data line carries the
-// empty-choices usage chunk, returning its token counts.
-func parseUsageOnlyEvent(event []byte) (Usage, bool) {
+// sseEventMeta is one SSE event's harvested fields.
+type sseEventMeta struct {
+	usage     *Usage
+	model     string
+	usageOnly bool // the empty-choices usage chunk
+}
+
+// parseSSEEvent parses one event's data line. ok is false for events with
+// no parseable JSON payload ([DONE] markers, comment lines).
+func parseSSEEvent(event []byte) (sseEventMeta, bool) {
 	for _, line := range bytes.Split(event, []byte("\n")) {
 		data, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
 		if !ok {
@@ -178,15 +208,18 @@ func parseUsageOnlyEvent(event []byte) (Usage, bool) {
 		var chunk struct {
 			Choices []json.RawMessage `json:"choices"`
 			Usage   *Usage            `json:"usage"`
+			Model   string            `json:"model"`
 		}
 		if err := json.Unmarshal(data, &chunk); err != nil {
 			continue // [DONE] markers and comment lines
 		}
-		if chunk.Usage != nil && len(chunk.Choices) == 0 {
-			return *chunk.Usage, true
-		}
+		return sseEventMeta{
+			usage:     chunk.Usage,
+			model:     chunk.Model,
+			usageOnly: chunk.Usage != nil && len(chunk.Choices) == 0,
+		}, true
 	}
-	return Usage{}, false
+	return sseEventMeta{}, false
 }
 
 // RewriteModel replaces the "model" field of an OpenAI-style JSON request

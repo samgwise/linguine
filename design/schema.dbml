@@ -104,7 +104,7 @@ Table request_audit_logs {
   api_key_id         text [ref: > api_keys.id, note: 'Nullable for unauthenticated internal requests']
   node_id            text [ref: > nodes.id, note: 'Worker node that served the inference']
   model_requested    text [not null]
-  model_served       text [not null]
+  model_served       text [not null, note: 'Per-request attribution: the model the engine echoed back, else the dispatch target — never the node\'s heartbeat active-model label, which is stale and meaningless for multi-engine nodes']
   prompt_tokens      integer [default: 0]
   completion_tokens  integer [default: 0]
   ttft_ms            integer [note: 'Time To First Token in milliseconds']

@@ -520,10 +520,15 @@ func (s *Server) handleIngress(path string) func(fiber.Ctx) error {
 			return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": fiber.Map{"message": "dispatch failed"}})
 		}
 		ac := auditContext{
-			apiKeyID:       ak.ID,
-			nodeID:         node.id,
-			modelReq:       modelRequested,
-			modelServed:    node.activeModel,
+			apiKeyID: ak.ID,
+			nodeID:   node.id,
+			modelReq: modelRequested,
+			// Attribute per request, not per heartbeat: the dispatch target is
+			// what the engine was asked to serve (correct for multi-engine
+			// nodes), and the response's echoed model — applied later — is the
+			// ground truth. The node's advertised active model is a heartbeat
+			// label: stale and meaningless for nodes serving several models.
+			modelServed:    model,
 			start:          time.Now(),
 			streamed:       streamed,
 			dropUsageChunk: dropUsageChunk,
@@ -568,9 +573,14 @@ func (s *Server) streamResponse(c fiber.Ctx, reqID string, node *nodeEntry, ch c
 			case protocol.FrameTypeChunk:
 				ac.observeTTFT()
 				payload := f.Payload
-				if fwd, usage, found := protocol.HarvestSSEUsage(payload, ac.dropUsageChunk); found {
-					ac.promptTokens = usage.PromptTokens
-					ac.completionTokens = usage.CompletionTokens
+				if fwd, meta, foundUsage := protocol.HarvestSSE(payload, ac.dropUsageChunk); foundUsage || meta.Model != "" {
+					if meta.HasUsage {
+						ac.promptTokens = meta.Usage.PromptTokens
+						ac.completionTokens = meta.Usage.CompletionTokens
+					}
+					if meta.Model != "" {
+						ac.modelServed = meta.Model
+					}
 					payload = fwd
 				}
 				_, _ = w.Write(payload)
@@ -612,9 +622,14 @@ func (s *Server) bufferedResponse(c fiber.Ctx, reqID string, node *nodeEntry, ch
 			buf.Write(f.Payload)
 		case protocol.FrameTypeEOF:
 			c.Set(fiber.HeaderContentType, fiber.MIMEApplicationJSON)
-			if usage, ok := protocol.ParseResponseUsage(buf.Bytes()); ok {
-				ac.promptTokens = usage.PromptTokens
-				ac.completionTokens = usage.CompletionTokens
+			if meta := protocol.ParseResponseMeta(buf.Bytes()); meta.HasUsage || meta.Model != "" {
+				if meta.HasUsage {
+					ac.promptTokens = meta.Usage.PromptTokens
+					ac.completionTokens = meta.Usage.CompletionTokens
+				}
+				if meta.Model != "" {
+					ac.modelServed = meta.Model
+				}
 			}
 			s.recordAudit(ac, fiber.StatusOK)
 			return c.Status(fiber.StatusOK).Send(buf.Bytes())
@@ -647,8 +662,10 @@ func isStream(body []byte) bool {
 // captured at dispatch and finalised on stream/buffer completion. Token
 // counts and TTFT are harvested from the response as it crosses the router:
 // from the engine's usage object (buffered) or the usage-only SSE chunk
-// (streamed). Endpoints whose engines report no usage (some audio forms)
-// record zeros — best-effort by design.
+// (streamed). modelServed starts as the dispatch target and is upgraded to
+// the model the engine echoed back when the response carries one — the
+// per-request ground truth. Endpoints whose engines report no usage (some
+// audio forms) record zeros — best-effort by design.
 type auditContext struct {
 	apiKeyID    string
 	nodeID      string

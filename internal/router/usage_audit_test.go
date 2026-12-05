@@ -13,9 +13,9 @@ import (
 	"github.com/samgw/linguine/internal/testutil"
 )
 
-// usageStreamStub streams a delta chunk, the engine's usage-only chunk and
-// [DONE], capturing the dispatched request body so tests can assert what the
-// router sent upstream.
+// usageStreamStub streams a delta chunk (echoing the model the engine
+// "served"), the usage-only chunk and [DONE], capturing the dispatched
+// request body so tests can assert what the router sent upstream.
 func usageStreamStub(t *testing.T, captured *string) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -24,7 +24,7 @@ func usageStreamStub(t *testing.T, captured *string) *httptest.Server {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		flusher, _ := w.(http.Flusher)
-		io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n")
+		io.WriteString(w, "data: {\"model\":\"served-model\",\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n")
 		if flusher != nil {
 			flusher.Flush()
 		}
@@ -102,6 +102,9 @@ func TestStreamUsageCapturedAndWithheld(t *testing.T) {
 	if e.PromptTokens != 12 || e.CompletionTokens != 34 {
 		t.Errorf("audit tokens: got %d/%d want 12/34", e.PromptTokens, e.CompletionTokens)
 	}
+	if e.ModelServed != "served-model" {
+		t.Errorf("audit model: got %q want the engine echo served-model", e.ModelServed)
+	}
 	if !e.WasStreamed {
 		t.Error("audit should record the request as streamed")
 	}
@@ -140,8 +143,12 @@ func TestStreamUsageClientOptInPassesThrough(t *testing.T) {
 	}
 
 	entries := waitForAudit(t, h, 1)
-	if e := entries[0]; e.PromptTokens != 12 || e.CompletionTokens != 34 {
+	e := entries[0]
+	if e.PromptTokens != 12 || e.CompletionTokens != 34 {
 		t.Errorf("audit tokens: got %d/%d want 12/34", e.PromptTokens, e.CompletionTokens)
+	}
+	if e.ModelServed != "served-model" {
+		t.Errorf("audit model: got %q want the engine echo served-model", e.ModelServed)
 	}
 }
 
@@ -149,7 +156,7 @@ func TestStreamUsageClientOptInPassesThrough(t *testing.T) {
 // lands in the audit entry with the client body untouched.
 func TestBufferedUsageCaptured(t *testing.T) {
 	h := setup(t, 0)
-	upstream := `{"id":"chat-1","choices":[{"message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":3,"completion_tokens":9}}`
+	upstream := `{"id":"chat-1","model":"served-model","choices":[{"message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":3,"completion_tokens":9}}`
 	stub := testutil.NewNonStreamingEngineStub(t, upstream)
 	h.startDaemon(t, stub.URL)
 
@@ -177,7 +184,50 @@ func TestBufferedUsageCaptured(t *testing.T) {
 	if e.PromptTokens != 3 || e.CompletionTokens != 9 {
 		t.Errorf("audit tokens: got %d/%d want 3/9", e.PromptTokens, e.CompletionTokens)
 	}
+	if e.ModelServed != "served-model" {
+		t.Errorf("audit model: got %q want the engine echo served-model", e.ModelServed)
+	}
 	if e.WasStreamed {
 		t.Error("audit should record the request as non-streamed")
+	}
+}
+
+// TestTargetedAuditUsesDispatchTarget proves model stats attribute the
+// dispatch target when the engine echoes nothing back: a request for a
+// specifically claimed model must be audited under that model even though
+// the node's advertised active model is a different catalog entry (the
+// first-claim fallback a multi-model worker reports in its heartbeat).
+func TestTargetedAuditUsesDispatchTarget(t *testing.T) {
+	h := setup(t, 0)
+	// The catalog lists aardvark first, so the worker's heartbeat advertises
+	// aardvark as its active model; dispatch targets whisper-large-v3.
+	h.startCatalogDaemon(t, "node-whisper", []string{"aardvark-model", "whisper-large-v3"})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ln, err := h.server.Start(ctx)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer h.server.Shutdown()
+
+	url := "http://" + ln.Addr().String() + "/v1/chat/completions"
+	resp := waitForWorker(t, h, url, `{"model":"whisper-large-v3","stream":true}`)
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if !strings.Contains(string(body), "node-whisper") {
+		t.Errorf("stream should carry the serving node marker:\n got %q", body)
+	}
+
+	entries := waitForAudit(t, h, 1)
+	e := entries[0]
+	if e.ModelServed != "whisper-large-v3" {
+		t.Errorf("audit model: got %q want the dispatch target whisper-large-v3", e.ModelServed)
+	}
+	if e.ModelRequested != "whisper-large-v3" {
+		t.Errorf("audit requested model: got %q want whisper-large-v3", e.ModelRequested)
 	}
 }
