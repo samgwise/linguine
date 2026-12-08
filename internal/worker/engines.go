@@ -130,8 +130,10 @@ func (r *EngineRegistry) ResourceEntries() []protocol.ResourceEntry {
 			State:            string(e.State),
 			Models:           e.Models,
 			Detail:           e.Detail,
+			Warm:             e.Warm,
 			Activations:      e.Activations,
 			Evictions:        e.Evictions,
+			Preemptions:      e.Preemptions,
 			Failures:         e.Failures,
 			LastActivationMs: e.LastActivationMs,
 		}

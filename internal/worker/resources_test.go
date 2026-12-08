@@ -123,6 +123,28 @@ func TestRegistryMergesProbedClaimsForReadyCatchAllEngines(t *testing.T) {
 	}
 }
 
+func TestRegistryResourceEntriesCarryWarmFlag(t *testing.T) {
+	m := resource.NewManager()
+	if err := m.Register(context.Background(), resource.Config{
+		Name:   "standby",
+		Driver: &resourceFakeDriver{state: resource.StateReady},
+		Models: []string{"m"},
+		Warm:   true,
+	}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+	r := NewEngineRegistry(RegisteredEngine{
+		Name:     "standby",
+		Engine:   deadEngine(),
+		Serves:   []string{"m"},
+		Resource: "standby",
+	}).WithResources(m)
+	entries := r.ResourceEntries()
+	if len(entries) != 1 || !entries[0].Warm {
+		t.Errorf("resource entries should carry the warm flag: %+v", entries)
+	}
+}
+
 func TestRegistryEnginesWithoutResourcesUnaffected(t *testing.T) {
 	// No manager wired: plain engines behave exactly as before.
 	r := NewEngineRegistry(RegisteredEngine{
@@ -225,6 +247,11 @@ func TestDaemonHeartbeatCarriesResources(t *testing.T) {
 	var hb protocol.Heartbeat
 	if err := json.Unmarshal(env.Payload, &hb); err != nil {
 		t.Fatalf("decode heartbeat: %v", err)
+	}
+	// A daemon with no dispatched jobs reports idle — the warm-standby
+	// pass's idleness probe.
+	if !d.Idle() {
+		t.Error("a daemon with no in-flight jobs should report idle")
 	}
 	if len(hb.Resources) != 1 {
 		t.Fatalf("heartbeat resources: got %+v", hb.Resources)

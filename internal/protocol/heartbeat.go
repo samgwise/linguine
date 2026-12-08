@@ -42,16 +42,19 @@ type CatalogEntry struct {
 // draining, stopping, blocked, failed); Models lists the capabilities the
 // resource claims regardless of state, so the router can tell which models
 // would become available by activating it; Detail carries a human-readable
-// explanation (e.g. an activation failure reason).
+// explanation (e.g. an activation failure reason). Warm marks a keep-warm
+// standby the worker keeps ready while idle.
 type ResourceEntry struct {
 	Name     string   `json:"name"`
 	State    string   `json:"state"`
 	Provider string   `json:"provider,omitempty"`
 	Models   []string `json:"models,omitempty"`
 	Detail   string   `json:"detail,omitempty"`
+	Warm     bool     `json:"warm,omitempty"`
 	// Lifecycle counters since worker start, for the dashboard.
 	Activations      int   `json:"activations,omitempty"`
 	Evictions        int   `json:"evictions,omitempty"`
+	Preemptions      int   `json:"preemptions,omitempty"`
 	Failures         int   `json:"failures,omitempty"`
 	LastActivationMs int64 `json:"last_activation_ms,omitempty"`
 }

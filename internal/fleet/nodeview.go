@@ -15,6 +15,7 @@ type CatalogEntry struct {
 // lifecycle that may or may not be running. State uses the worker's
 // lifecycle vocabulary; Models lists the capabilities the resource claims
 // regardless of state, so the dashboard can show demand-activatable models.
+// Warm marks a keep-warm standby the worker keeps ready while idle.
 // The counters are cumulative since the worker started.
 type ResourceView struct {
 	Name             string
@@ -22,8 +23,10 @@ type ResourceView struct {
 	Provider         string
 	Models           []string
 	Detail           string
+	Warm             bool
 	Activations      int
 	Evictions        int
+	Preemptions      int
 	Failures         int
 	LastActivationMs int64
 }

@@ -481,8 +481,10 @@ func resourceViews(entries []protocol.ResourceEntry) []fleet.ResourceView {
 			Provider:         r.Provider,
 			Models:           r.Models,
 			Detail:           r.Detail,
+			Warm:             r.Warm,
 			Activations:      r.Activations,
 			Evictions:        r.Evictions,
+			Preemptions:      r.Preemptions,
 			Failures:         r.Failures,
 			LastActivationMs: r.LastActivationMs,
 		})

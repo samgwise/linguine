@@ -131,6 +131,31 @@ func TestRouterRejectsNonWSMeshScheme(t *testing.T) {
 	}
 }
 
+func TestWorkerWarmResourceConfig(t *testing.T) {
+	path := writeTOML(t, "worker.toml", `
+node_id = "n"
+enrollment_token = "t"
+router.nng_addr = "ws://r:9000/mesh"
+[[resources]]
+name = "standby"
+warm = true
+[[resources.engines]]
+url = "http://e:8080/v1/chat/completions"
+serves = ["m"]
+`)
+	cfg, err := LoadWorker(path)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	res, err := cfg.EffectiveResources()
+	if err != nil {
+		t.Fatalf("resources: %v", err)
+	}
+	if len(res) != 1 || !res[0].Warm {
+		t.Errorf("warm flag: got %+v", res)
+	}
+}
+
 func TestRouterAuditDefaults(t *testing.T) {
 	cfg, err := LoadRouter("")
 	if err != nil {

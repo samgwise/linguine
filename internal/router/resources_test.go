@@ -200,6 +200,24 @@ func TestSelectNodeForModelColdFallback(t *testing.T) {
 	}
 }
 
+// TestResourceViewCarriesWarmFlag proves the warm-standby flag and
+// preemption counter survive the heartbeat → dashboard view conversion.
+func TestResourceViewCarriesWarmFlag(t *testing.T) {
+	views := resourceViews([]protocol.ResourceEntry{
+		{Name: "standby", State: "ready", Warm: true, Preemptions: 2},
+		{Name: "plain", State: "cold"},
+	})
+	if len(views) != 2 {
+		t.Fatalf("views: got %d want 2", len(views))
+	}
+	if !views[0].Warm || views[0].Preemptions != 2 {
+		t.Errorf("warm view: got %+v", views[0])
+	}
+	if views[1].Warm || views[1].Preemptions != 0 {
+		t.Errorf("plain view: got %+v", views[1])
+	}
+}
+
 func TestSelectNodeForModelSkipsUnservableResourceStates(t *testing.T) {
 	r := newTestRegistry(t, time.Minute)
 	now := time.Now()

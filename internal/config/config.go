@@ -305,9 +305,17 @@ type WorkerResourceConfig struct {
 	BackoffMax     Duration `toml:"backoff_max"`
 	// Conflict policy: ConflictsWith names resources that must not be active
 	// at the same time as this one; Exclusive marks this resource as
-	// conflicting with every other resource on the worker.
+	// conflicting with every other resource on the worker. Two conflicting
+	// warm standbys resolve by registration order: the first registered
+	// warms up, the second waits cold until the first is gone.
 	ConflictsWith []string `toml:"conflicts_with"`
 	Exclusive     bool     `toml:"exclusive"`
+	// Warm keeps the resource as a hot standby: the worker activates it at
+	// start and whenever the worker is idle, so the next request skips the
+	// cold-start. A warm resource is never idle-evicted, and a demand
+	// activation that conflicts with it preempts it (it re-warms on the
+	// next idle pass). A no-op for unmanaged resources (always ready).
+	Warm bool `toml:"warm"`
 	// Declared hardware requirements. Advisory in the first implementation:
 	// advertised in heartbeats for scheduling, not enforced against the host.
 	VRAMMB uint64 `toml:"vram_mb"`

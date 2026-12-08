@@ -145,16 +145,10 @@ func main() {
 			Exclusive:       rc.Exclusive,
 			BackoffInitial:  rc.BackoffInitial.D(),
 			BackoffMax:      rc.BackoffMax.D(),
+			Warm:            rc.Warm,
 		}); err != nil {
 			log.Fatalf("register resource %s: %v", rc.Name, err)
 		}
-	}
-
-	// Reconcile resource state periodically so out-of-band changes (a
-	// supervisor restarting a unit, an operator stopping a service) are
-	// adopted and reflected in heartbeats.
-	if len(resources) > 0 {
-		go manager.Run(ctx, resourceInspectInterval)
 	}
 
 	var meshTLS *tls.Config
@@ -172,6 +166,15 @@ func main() {
 		log.Fatalf("create daemon: %v", err)
 	}
 	defer d.Close()
+
+	// Reconcile resource state periodically so out-of-band changes (a
+	// supervisor restarting a unit, an operator stopping a service) are
+	// adopted and reflected in heartbeats. The same loop warms warm
+	// standbys when the worker is idle — the daemon's in-flight counter is
+	// the idleness probe, so warming never contends with live traffic.
+	if len(resources) > 0 {
+		go manager.Run(ctx, resourceInspectInterval, d.Idle)
+	}
 
 	runErr := make(chan error, 1)
 	go func() {

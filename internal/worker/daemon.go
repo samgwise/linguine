@@ -69,6 +69,11 @@ type Daemon struct {
 	warnCount int
 }
 
+// Idle reports whether the worker has no dispatched jobs in flight — the
+// idleness probe the resource manager's warm-standby pass runs under, so
+// warming never contends with live traffic.
+func (d *Daemon) Idle() bool { return d.activeRequests.Load() == 0 }
+
 // State returns the worker's current connection state (ConnState*).
 func (d *Daemon) State() string {
 	d.mu.Lock()

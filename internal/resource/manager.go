@@ -48,6 +48,11 @@ type Config struct {
 	// BackoffInitial, capped at BackoffMax.
 	BackoffInitial time.Duration
 	BackoffMax     time.Duration
+	// Warm marks the resource a keep-warm standby: the worker activates it
+	// at start and whenever the worker is idle, it is never idle-evicted,
+	// and a demand activation that conflicts with it preempts it. A no-op
+	// for unmanaged resources (they are always ready).
+	Warm bool
 }
 
 // Entry is a snapshot of one resource's lifecycle state for heartbeat and
@@ -57,8 +62,10 @@ type Entry struct {
 	State            State
 	Models           []string
 	Detail           string
+	Warm             bool
 	Activations      int
 	Evictions        int
+	Preemptions      int
 	Failures         int
 	LastActivationMs int64
 }
@@ -87,9 +94,11 @@ type managed struct {
 	backoffUntil time.Time
 	// Lifecycle counters for observability, carried in heartbeats and the
 	// dashboard: successful activations, evictions initiated by the idle
-	// policy, failed activations, and the most recent activation duration.
+	// policy, preemptions of this warm standby by demand, failed
+	// activations, and the most recent activation duration.
 	activations       int
 	evictions         int
+	preemptions       int
 	failedActivations int
 	lastActivationMs  int64
 }
@@ -211,8 +220,10 @@ func (m *Manager) Snapshot() []Entry {
 			State:            r.state,
 			Models:           models,
 			Detail:           r.detail,
+			Warm:             r.cfg.Warm,
 			Activations:      r.activations,
 			Evictions:        r.evictions,
+			Preemptions:      r.preemptions,
 			Failures:         r.failedActivations,
 			LastActivationMs: r.lastActivationMs,
 		})
@@ -276,9 +287,26 @@ func (m *Manager) Activate(ctx context.Context, name string) error {
 		return fmt.Errorf("resource: %s is blocked after a failure (retry in ~%s): %s", name, remaining, detail)
 	}
 	if clash := m.conflictingActive(r); clash != "" {
+		// A warm standby yields to demand: an idle standby is preempted so
+		// the demanded model can start. Demand always beats standby —
+		// without this, a warm resource would make its conflicting models
+		// unroutable. Other active resources keep the fail-fast rule.
+		if !m.preemptibleWarm(clash) {
+			m.mu.Unlock()
+			log.Printf("[resource] %s: activation refused: conflicts with active resource %q (scheduling bug?)", name, clash)
+			return fmt.Errorf("resource %q conflicts with active resource %q", name, clash)
+		}
 		m.mu.Unlock()
-		log.Printf("[resource] %s: activation refused: conflicts with active resource %q (scheduling bug?)", name, clash)
-		return fmt.Errorf("resource %q conflicts with active resource %q", name, clash)
+		log.Printf("[resource] %s: warm standby %q yields to demand activation", name, clash)
+		m.mu.Lock()
+		m.res[clash].preemptions++
+		m.mu.Unlock()
+		if err := m.Deactivate(ctx, clash); err != nil {
+			return fmt.Errorf("resource %q needs the warm standby %q preempted, but it could not be stopped: %w", name, clash, err)
+		}
+		// Retry from the top: the standby is cold now, though another
+		// conflicting resource may remain.
+		return m.Activate(ctx, name)
 	}
 	// Cold or failed: start an activation flight.
 	f := &flight{done: make(chan struct{})}
@@ -339,6 +367,17 @@ func mutuallyExclusive(a, b *managed) bool {
 		return true
 	}
 	return slices.Contains(a.cfg.ConflictsWith, b.cfg.Name) || slices.Contains(b.cfg.ConflictsWith, a.cfg.Name)
+}
+
+// preemptibleWarm reports whether the named conflicting resource is an idle
+// warm standby that demand may displace: warm-configured, ready, with no
+// in-flight requests or running transition. The Manager's mutex must be held.
+func (m *Manager) preemptibleWarm(name string) bool {
+	other, ok := m.res[name]
+	if !ok || !other.cfg.Warm {
+		return false
+	}
+	return other.state == StateReady && other.inflight == 0 && other.flight == nil
 }
 
 // backoffDeadline computes the next retry time after a consecutive failure.
@@ -511,7 +550,8 @@ func (m *Manager) Acquire(name string) (func(), error) {
 
 // evictIdle deactivates ready resources whose idle and residency policies
 // allow it. Called from the inspection loop; each eviction runs in its own
-// goroutine so one slow drain cannot stall the others.
+// goroutine so one slow drain cannot stall the others. Warm standbys are
+// never evicted: the operator's keep-warm intent outranks the idle policy.
 func (m *Manager) evictIdle(ctx context.Context) {
 	m.mu.Lock()
 	now := time.Now()
@@ -525,7 +565,7 @@ func (m *Manager) evictIdle(ctx context.Context) {
 		if r.state != StateReady || r.flight != nil || r.inflight > 0 {
 			continue
 		}
-		if r.cfg.IdleEvictAfter <= 0 {
+		if r.cfg.Warm || r.cfg.IdleEvictAfter <= 0 {
 			continue
 		}
 		idle := now.Sub(r.lastUsed)
@@ -596,6 +636,70 @@ func hasStatusCommand(driver Driver) bool {
 	return ok && len(e.cfg.Status) > 0
 }
 
+// warmStandbys activates cold warm-configured resources when the worker is
+// idle, so a standby is hot before the next request needs it. Called from
+// the inspection loop after reconciliation and backoff expiry, so a blocked
+// standby is retried only once its backoff window has elapsed. Conflicting
+// resources are skipped quietly — the pass repeats next tick, and Activate
+// still re-checks conflicts atomically. Each warm-up runs in its own
+// goroutine; a warm-up that fails lands in the ordinary blocked/backoff
+// flow. A standby waiting while a conflicting resource is active is not an
+// error: that resource owns the host for now.
+func (m *Manager) warmStandbys(ctx context.Context, workerIdle bool) {
+	if !workerIdle {
+		return
+	}
+	m.mu.Lock()
+	var due []*managed
+	for _, name := range m.order {
+		r := m.res[name]
+		if !r.cfg.Warm || r.state != StateCold || r.flight != nil {
+			continue
+		}
+		if clash := m.conflictingActive(r); clash != "" {
+			continue
+		}
+		// Reserve against earlier candidates of this pass so two
+		// conflicting standbys warm in registration order rather than
+		// racing each other's activations.
+		reserved := false
+		for _, d := range due {
+			if mutuallyExclusive(r, d) {
+				reserved = true
+				break
+			}
+		}
+		if reserved {
+			continue
+		}
+		due = append(due, r)
+	}
+	m.mu.Unlock()
+	for _, r := range due {
+		name := r.cfg.Name
+		go func() {
+			if err := m.Activate(ctx, name); err != nil {
+				log.Printf("[resource] %s: warm-up failed: %v", name, err)
+			}
+		}()
+	}
+}
+
+// managerIdle is the fallback idleness probe when the worker supplies none:
+// every resource is quiescent (no in-flight requests, no transitions).
+// The Manager's mutex must not be held.
+func (m *Manager) managerIdle() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, name := range m.order {
+		r := m.res[name]
+		if r.inflight > 0 || r.flight != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // ReconcileAll inspects every resource once.
 func (m *Manager) ReconcileAll(ctx context.Context) {
 	m.mu.Lock()
@@ -606,10 +710,15 @@ func (m *Manager) ReconcileAll(ctx context.Context) {
 	}
 }
 
-// Run inspects every resource and expires elapsed backoffs on a ticker
-// until ctx is cancelled. It is non-blocking; the first pass happens
-// immediately. The same tick drives idle eviction.
-func (m *Manager) Run(ctx context.Context, interval time.Duration) {
+// Run inspects every resource, expires elapsed backoffs, evicts idle
+// resources and warms standbys on a ticker until ctx is cancelled. It is
+// non-blocking; the first pass happens immediately.
+//
+// workerIdle, when non-nil, reports whether the whole worker is quiet —
+// warming must not contend with a busy engine, and only the worker knows
+// about traffic that bypasses these resources (a plain always-on engine).
+// nil falls back to manager-internal idleness.
+func (m *Manager) Run(ctx context.Context, interval time.Duration, workerIdle func() bool) {
 	pass := func() {
 		m.ReconcileAll(ctx)
 		m.mu.Lock()
@@ -618,6 +727,11 @@ func (m *Manager) Run(ctx context.Context, interval time.Duration) {
 		}
 		m.mu.Unlock()
 		m.evictIdle(ctx)
+		idle := m.managerIdle()
+		if workerIdle != nil {
+			idle = workerIdle()
+		}
+		m.warmStandbys(ctx, idle)
 	}
 	pass()
 	ticker := time.NewTicker(interval)
