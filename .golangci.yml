@@ -38,7 +38,7 @@ linters:
       # Inflections need their own entries: misspell flags the whole word,
       # so 'serialise' does not cover 'serialises'.
       - linters: [misspell]
-        text: '`(artefact|behaviour|cancelled|dialled|dialling|enrol|enrols|enrolled|enrolment|enrolments|finalised|honour|honoured|honouring|honours|labelled|serialise|serialised|serialises|serialising|unlabelled)` is a misspelling'
+        text: '`(artefact|behaviour|cancelled|dialled|dialling|enrol|enrols|enrolled|enrolment|enrolments|finalised|honour|honoured|honouring|honours|labelled|labelling|serialise|serialised|serialises|serialising|unlabelled)` is a misspelling'
 
 formatters:
   enable:
