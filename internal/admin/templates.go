@@ -8,7 +8,6 @@ import (
 	"github.com/samgw/linguine/internal/alias"
 	"github.com/samgw/linguine/internal/audit"
 	"github.com/samgw/linguine/internal/auth"
-	"github.com/samgw/linguine/internal/fleet"
 )
 
 // All dynamic dashboard pages render through html/template with structured
@@ -22,24 +21,12 @@ import (
 // Templates use the stdlib html/template rather than templ so the build stays
 // pure-Go with no external code generator required.
 
+// Catalog and resource model cells render from resolved label slices
+// (labels.go) so each entry can carry its own alias chip and tooltip.
 var funcMap = template.FuncMap{
 	"fmtTime": func(t time.Time) string { return t.Format(time.RFC3339) },
-	// joinCatalog renders a node's attributed catalog compactly for a table
-	// cell: each model as "name (provider)".
-	"joinCatalog": func(entries []fleet.CatalogEntry) string {
-		labels := make([]string, 0, len(entries))
-		for _, e := range entries {
-			if e.Provider == "" {
-				labels = append(labels, e.Name)
-			} else {
-				labels = append(labels, e.Name+" ("+e.Provider+")")
-			}
-		}
-		return strings.Join(labels, ", ")
-	},
-	"joinStrings": func(xs []string) string { return strings.Join(xs, ", ") },
-	"lower":       strings.ToLower,
-	"orDash":      orDash,
+	"lower":   strings.ToLower,
+	"orDash":  orDash,
 	// never reports whether a token's expiry is so far in the future that it
 	// is effectively non-expiring (EnrollmentRepo stores 100 years out for
 	// ttl == 0 rather than a NULL expiry).
@@ -100,6 +87,9 @@ input, select { padding: 8px 10px; border: 1px solid #d0d7de; border-radius: 6px
 .snippet { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 14px 16px; overflow-x: auto; font-size: 13px; }
 button { padding: 8px 16px; border: 0; border-radius: 6px; background: #1f6feb; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
 .muted { color: #57606a; }
+/* The alias chip marks a model shown under its public (alias) name; the
+   title attribute carries the raw advertised name behind it. */
+.alias-chip { background: #ddf4ff; color: #0969da; border-radius: 999px; padding: 1px 6px; font-size: 11px; font-weight: 600; }
 a { color: #0969da; }
 </style>
 </head>
@@ -167,13 +157,13 @@ func loginPage() string {
 // homeData is the structured payload for the dashboard home page.
 type homeData struct {
 	pageData
-	Nodes   []fleet.NodeView
+	Nodes   []displayNode
 	Online  int
 	Total   int
 	Offline int
 }
 
-func homePage(nodes []fleet.NodeView, online int) string {
+func homePage(nodes []displayNode, online int) string {
 	return renderPage(homeTmpl, homeData{
 		pageData: pageData{Title: "Dashboard"},
 		Nodes:    nodes,
@@ -186,10 +176,10 @@ func homePage(nodes []fleet.NodeView, online int) string {
 // nodesData is the structured payload for the node inventory page.
 type nodesData struct {
 	pageData
-	Nodes []fleet.NodeView
+	Nodes []displayNode
 }
 
-func nodesPage(nodes []fleet.NodeView) string {
+func nodesPage(nodes []displayNode) string {
 	return renderPage(nodesTmpl, nodesData{pageData: pageData{Title: "Nodes"}, Nodes: nodes})
 }
 
@@ -197,7 +187,7 @@ func nodesPage(nodes []fleet.NodeView) string {
 // self-poll (hx-swap="outerHTML"). Full pages stay reserved for navigation;
 // a fragment response must not carry the page chrome or each poll would
 // nest another header into the table.
-func nodesFragment(nodes []fleet.NodeView) string {
+func nodesFragment(nodes []displayNode) string {
 	var b strings.Builder
 	if err := nodesTmpl.ExecuteTemplate(&b, "nodes_table", nodesData{Nodes: nodes}); err != nil {
 		return "admin: render error: " + err.Error()
@@ -208,16 +198,16 @@ func nodesFragment(nodes []fleet.NodeView) string {
 // nodeDetailData is the structured payload for a single node's detail page.
 type nodeDetailData struct {
 	pageData
-	N fleet.NodeView
+	N displayNode
 }
 
-func nodeDetailPage(n fleet.NodeView) string {
+func nodeDetailPage(n displayNode) string {
 	return renderPage(nodeDetailTmpl, nodeDetailData{pageData: pageData{Title: n.ID}, N: n})
 }
 
-// statusLabel renders a NodeView's status, appending the rejection reason
-// for connection claims (e.g. "connecting (auth_failed)").
-func statusLabel(n fleet.NodeView) string {
+// statusLabel renders a displayNode's status, appending the rejection
+// reason for connection claims (e.g. "connecting (auth_failed)").
+func statusLabel(n displayNode) string {
 	if n.ClaimReason == "" {
 		return n.Status
 	}
@@ -334,17 +324,18 @@ func modelAliasesPage(entries []alias.Entry, errFlash string) string {
 
 // metricsData is the structured payload for the metrics page: windowed
 // totals with the error rate precomputed, plus the per-model, per-node and
-// daily aggregates.
+// daily aggregates. ByModel rows carry their models resolved to public
+// (alias) labels.
 type metricsData struct {
 	pageData
 	Summary  audit.Summary
 	ErrorPct float64
-	ByModel  []audit.ModelRow
+	ByModel  []modelRowDisplay
 	ByNode   []audit.NodeRow
 	Daily    []audit.DailyRow
 }
 
-func metricsPage(summary audit.Summary, byModel []audit.ModelRow, byNode []audit.NodeRow, daily []audit.DailyRow) string {
+func metricsPage(summary audit.Summary, byModel []modelRowDisplay, byNode []audit.NodeRow, daily []audit.DailyRow) string {
 	var errPct float64
 	if summary.Requests > 0 {
 		errPct = float64(summary.Errors) / float64(summary.Requests) * 100
@@ -362,7 +353,7 @@ func metricsPage(summary audit.Summary, byModel []audit.ModelRow, byNode []audit
 // metricsPanels renders the metrics cards and tables without page chrome —
 // the fragment the 30s htmx self-poll swaps in. Defined as a separate
 // template embedded in the full page so poll and page stay in sync.
-func metricsPanels(summary audit.Summary, byModel []audit.ModelRow, byNode []audit.NodeRow, daily []audit.DailyRow) string {
+func metricsPanels(summary audit.Summary, byModel []modelRowDisplay, byNode []audit.NodeRow, daily []audit.DailyRow) string {
 	var b strings.Builder
 	tmpl := template.Must(template.Must(base.Clone()).Parse(metricsPanelsSource))
 	var errPct float64
@@ -399,7 +390,7 @@ const metricsPanelsSource = `{{define "metrics_panels"}}
 <tr><td colspan="9" class="muted">No requests recorded in this window.</td></tr>
 {{- end}}
 {{range .ByModel}}
-<tr><td>{{.Model}}</td><td>{{.Requests}}</td><td>{{.Errors}}</td><td>{{.PromptTokens}}</td><td>{{.CompletionTokens}}</td><td>{{printf "%.0f" .AvgTTFTMs}}</td><td>{{printf "%.0f" .AvgDurationMs}}</td><td>{{.MaxDurationMs}}</td><td>{{printf "%.1f" .RealizedTPS}}</td></tr>
+<tr><td>{{.Label.Name}}{{if .Label.Raw}} <span class="alias-chip" title="alias for {{.Label.Raw}}">alias</span>{{end}}</td><td>{{.Requests}}</td><td>{{.Errors}}</td><td>{{.PromptTokens}}</td><td>{{.CompletionTokens}}</td><td>{{printf "%.0f" .AvgTTFTMs}}</td><td>{{printf "%.0f" .AvgDurationMs}}</td><td>{{.MaxDurationMs}}</td><td>{{printf "%.1f" .RealizedTPS}}</td></tr>
 {{- end}}
 </tbody></table>
 <h2>By node (24h)</h2>
@@ -429,14 +420,15 @@ const metricsSource = `{{define "content"}}
 {{end}}` + metricsPanelsSource
 
 // auditData is the structured payload for the audit page: recent request
-// audit log entries plus recent admin auth events.
+// audit log entries (served models resolved to public labels) plus recent
+// admin auth events.
 type auditData struct {
 	pageData
-	Entries     []audit.Entry
+	Entries     []auditEntryDisplay
 	AdminEvents []audit.AdminEvent
 }
 
-func auditPage(entries []audit.Entry, adminEvents []audit.AdminEvent) string {
+func auditPage(entries []auditEntryDisplay, adminEvents []audit.AdminEvent) string {
 	return renderPage(auditTmpl, auditData{
 		pageData:    pageData{Title: "Audit log"},
 		Entries:     entries,
@@ -479,7 +471,7 @@ const homeSource = `{{define "content"}}
 <tr><td colspan="5" class="muted">No workers enrolled.</td></tr>
 {{- end}}
 {{range .Nodes}}
-<tr><td><a href="/admin/nodes/{{.ID}}">{{.ID}}</a></td><td><span class="status {{.Status | lower}}">{{statusLabel .}}</span></td><td>{{.ActiveModel | orDash}}</td><td>{{.ActiveRequests}}</td><td>{{.LastHeartbeat | fmtTime}}</td></tr>
+<tr><td><a href="/admin/nodes/{{.ID}}">{{.ID}}</a></td><td><span class="status {{.Status | lower}}">{{statusLabel .}}</span></td><td>{{.Active.Name | orDash}}{{if .Active.Raw}} <span class="alias-chip" title="alias for {{.Active.Raw}}">alias</span>{{end}}</td><td>{{.ActiveRequests}}</td><td>{{.LastHeartbeat | fmtTime}}</td></tr>
 {{- end}}
 </tbody></table>
 {{end}}`
@@ -492,7 +484,7 @@ const nodesTableSource = `{{define "nodes_table"}}
 <tr><td colspan="8" class="muted">No workers enrolled.</td></tr>
 {{- end}}
 {{range .Nodes}}
-<tr><td><a href="/admin/nodes/{{.ID}}">{{.ID}}</a></td><td><span class="status {{.Status | lower}}">{{statusLabel .}}</span></td><td>{{.ActiveModel | orDash}}</td><td>{{.VRAMFreeMB}} / {{.VRAMTotalMB}}</td><td>{{.ActiveRequests}}</td><td>{{printf "%.1f" .EstimatedTPS}}</td><td>{{.Catalog | joinCatalog}}</td><td>{{.LastHeartbeat | fmtTime}}</td></tr>
+<tr><td><a href="/admin/nodes/{{.ID}}">{{.ID}}</a></td><td><span class="status {{.Status | lower}}">{{statusLabel .}}</span></td><td>{{.Active.Name | orDash}}{{if .Active.Raw}} <span class="alias-chip" title="alias for {{.Active.Raw}}">alias</span>{{end}}</td><td>{{.VRAMFreeMB}} / {{.VRAMTotalMB}}</td><td>{{.ActiveRequests}}</td><td>{{printf "%.1f" .EstimatedTPS}}</td><td>{{range $i, $e := .Catalog}}{{if $i}}, {{end}}{{$e.Name}}{{if $e.Provider}} ({{$e.Provider}}){{end}}{{if $e.Raw}} <span class="alias-chip" title="alias for {{$e.Raw}}">alias</span>{{end}}{{end}}</td><td>{{.LastHeartbeat | fmtTime}}</td></tr>
 {{- end}}
 </tbody></table>
 {{end}}`
@@ -507,13 +499,13 @@ const nodeDetailSource = `{{define "content"}}
 <div class="card"><h2>State</h2>
 <table><tbody>
 <tr><th>Status</th><td><span class="status {{.N.Status | lower}}">{{.N.Status}}</span></td></tr>
-<tr><th>Active model</th><td>{{.N.ActiveModel | orDash}}</td></tr>
+<tr><th>Active model</th><td>{{.N.Active.Name | orDash}}{{if .N.Active.Raw}} <span class="alias-chip" title="alias for {{.N.Active.Raw}}">alias</span> <span class="muted">{{.N.Active.Raw}}</span>{{end}}</td></tr>
 <tr><th>VRAM free / total (MB)</th><td>{{.N.VRAMFreeMB}} / {{.N.VRAMTotalMB}}</td></tr>
 <tr><th>Active requests</th><td>{{.N.ActiveRequests}}</td></tr>
 <tr><th>Estimated TPS</th><td>{{printf "%.1f" .N.EstimatedTPS}}</td></tr>
 <tr><th>Last heartbeat</th><td>{{.N.LastHeartbeat | fmtTime}}</td></tr>
 </tbody></table></div>
-<div class="card"><h2>Catalog</h2><p>{{.N.Catalog | joinCatalog}}</p></div>
+<div class="card"><h2>Catalog</h2><p>{{range $i, $e := .N.Catalog}}{{if $i}}, {{end}}{{$e.Name}}{{if $e.Provider}} ({{$e.Provider}}){{end}}{{if $e.Raw}} <span class="alias-chip" title="alias for {{$e.Raw}}">alias</span> <span class="muted">{{$e.Raw}}</span>{{end}}{{end}}</p></div>
 <div class="card"><h2>Managed resources</h2>
 {{- if not .N.Resources}}
 <p class="muted">No managed resources advertised.</p>
@@ -521,7 +513,7 @@ const nodeDetailSource = `{{define "content"}}
 {{- if .N.Resources}}
 <table><thead><tr><th>Resource</th><th>State</th><th>Provider</th><th>Models</th><th>Activations</th><th>Evictions</th><th>Preemptions</th><th>Failures</th><th>Last activation</th><th>Detail</th></tr></thead><tbody>
 {{range .N.Resources}}
-<tr><td>{{.Name}}</td><td><span class="status {{.State}}">{{.State}}{{if .Warm}} · warm{{end}}</span></td><td>{{.Provider | orDash}}</td><td>{{.Models | joinStrings}}</td><td>{{.Activations}}</td><td>{{.Evictions}}</td><td>{{.Preemptions}}</td><td>{{.Failures}}</td><td>{{if .LastActivationMs}}{{.LastActivationMs}} ms{{else}}—{{end}}</td><td>{{.Detail | orDash}}</td></tr>
+<tr><td>{{.Name}}</td><td><span class="status {{.State}}">{{.State}}{{if .Warm}} · warm{{end}}</span></td><td>{{.Provider | orDash}}</td><td>{{range $j, $m := .Models}}{{if $j}}, {{end}}{{$m.Name}}{{if $m.Raw}} <span class="alias-chip" title="alias for {{$m.Raw}}">alias</span>{{end}}{{end}}</td><td>{{.Activations}}</td><td>{{.Evictions}}</td><td>{{.Preemptions}}</td><td>{{.Failures}}</td><td>{{if .LastActivationMs}}{{.LastActivationMs}} ms{{else}}—{{end}}</td><td>{{.Detail | orDash}}</td></tr>
 {{- end}}
 </tbody></table>
 {{- end}}</div>
@@ -534,7 +526,7 @@ const auditSource = `{{define "content"}}
 <tr><td colspan="7" class="muted">No requests recorded yet.</td></tr>
 {{- end}}
 {{range .Entries}}
-<tr><td>{{.CreatedAt | fmtTime}}</td><td class="muted">{{.APIKeyID | shortID}}</td><td>{{.NodeID | orDash}}</td><td>{{.ModelRequested | orDash}} / {{.ModelServed | orDash}}</td><td>{{.WasStreamed}}</td><td>{{.StatusCode}}</td><td>{{.TotalDurationMs}}</td></tr>
+<tr><td>{{.CreatedAt | fmtTime}}</td><td class="muted">{{.APIKeyID | shortID}}</td><td>{{.NodeID | orDash}}</td><td>{{.ModelRequested | orDash}} / {{if .Served.Raw}}{{.Served.Name}} <span class="alias-chip" title="alias for {{.Served.Raw}}">alias</span>{{else}}{{.Served.Name | orDash}}{{end}}</td><td>{{.WasStreamed}}</td><td>{{.StatusCode}}</td><td>{{.TotalDurationMs}}</td></tr>
 {{- end}}
 </tbody></table>
 <h2>Admin auth events</h2>

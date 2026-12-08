@@ -311,7 +311,7 @@ func (s *Server) fleetView() []fleet.NodeView {
 }
 
 func (s *Server) home(c fiber.Ctx) error {
-	nodes := s.fleetView()
+	nodes := s.displayFleet()
 	online := 0
 	for _, n := range nodes {
 		if n.Status == "online" {
@@ -334,14 +334,14 @@ func (s *Server) nodesPage(c fiber.Ctx) error {
 		// The table polls itself every 5s with hx-swap="outerHTML"; returning
 		// the full page here would nest page chrome inside the table on every
 		// refresh.
-		return c.Type("html").SendString(nodesFragment(s.fleetView()))
+		return c.Type("html").SendString(nodesFragment(s.displayFleet()))
 	}
-	return c.Type("html").SendString(nodesPage(s.fleetView()))
+	return c.Type("html").SendString(nodesPage(s.displayFleet()))
 }
 
 func (s *Server) nodeDetailPage(c fiber.Ctx) error {
 	id := c.Params("id")
-	for _, n := range s.fleetView() {
+	for _, n := range s.displayFleet() {
 		if n.ID == id {
 			return c.Type("html").SendString(nodeDetailPage(n))
 		}
@@ -378,10 +378,11 @@ func (s *Server) metricsPage(c fiber.Ctx) error {
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).SendString("metrics daily query failed")
 	}
+	byModelDisp := s.modelRows(byModel)
 	if isFragmentRequest(c) {
-		return c.Type("html").SendString(metricsPanels(summary, byModel, byNode, daily))
+		return c.Type("html").SendString(metricsPanels(summary, byModelDisp, byNode, daily))
 	}
-	return c.Type("html").SendString(metricsPage(summary, byModel, byNode, daily))
+	return c.Type("html").SendString(metricsPage(summary, byModelDisp, byNode, daily))
 }
 
 func (s *Server) auditPage(c fiber.Ctx) error {
@@ -393,7 +394,7 @@ func (s *Server) auditPage(c fiber.Ctx) error {
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).SendString("admin audit query failed")
 	}
-	return c.Type("html").SendString(auditPage(entries, adminEvents))
+	return c.Type("html").SendString(auditPage(s.auditEntries(entries), adminEvents))
 }
 
 // keysPage renders the API key management page: a create form above a table
