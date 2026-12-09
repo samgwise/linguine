@@ -142,6 +142,41 @@ func (r *Repo) ByNode(ctx context.Context, window time.Duration) ([]NodeRow, err
 	return out, rows.Err()
 }
 
+// ErrorRow aggregates one failure reason's occurrence count over a window.
+type ErrorRow struct {
+	Message  string
+	Requests int64
+	LastSeen string // SQLite timestamp of the most recent occurrence
+}
+
+// TopErrors aggregates the most common failure reasons over the window,
+// busiest first. Rows whose error message predates capture (NULL) are
+// excluded — they have nothing to group by.
+func (r *Repo) TopErrors(ctx context.Context, window time.Duration, limit int) ([]ErrorRow, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	rows, err := r.db.QueryContext(ctx, `
+		SELECT error_message, COUNT(*), MAX(created_at)
+		FROM request_audit_logs
+		WHERE created_at >= ? AND status_code >= 400 AND error_message IS NOT NULL
+		GROUP BY error_message
+		ORDER BY COUNT(*) DESC LIMIT ?`, cutoff(window), limit)
+	if err != nil {
+		return nil, fmt.Errorf("audit: top errors: %w", err)
+	}
+	defer rows.Close()
+	var out []ErrorRow
+	for rows.Next() {
+		var e ErrorRow
+		if err := rows.Scan(&e.Message, &e.Requests, &e.LastSeen); err != nil {
+			return nil, fmt.Errorf("audit: top errors scan: %w", err)
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 // DailySeries returns per-UTC-day usage volume for the last days days.
 func (r *Repo) DailySeries(ctx context.Context, days int) ([]DailyRow, error) {
 	rows, err := r.db.QueryContext(ctx, `

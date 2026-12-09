@@ -378,11 +378,15 @@ func (s *Server) metricsPage(c fiber.Ctx) error {
 	if err != nil {
 		return c.Status(fiber.StatusInternalServerError).SendString("metrics daily query failed")
 	}
+	topErrors, err := s.audit.TopErrors(c.Context(), metricsWindow, 0)
+	if err != nil {
+		return c.Status(fiber.StatusInternalServerError).SendString("metrics top-errors query failed")
+	}
 	byModelDisp := s.modelRows(byModel)
 	if isFragmentRequest(c) {
-		return c.Type("html").SendString(metricsPanels(summary, byModelDisp, byNode, daily))
+		return c.Type("html").SendString(metricsPanels(summary, byModelDisp, byNode, topErrors, daily))
 	}
-	return c.Type("html").SendString(metricsPage(summary, byModelDisp, byNode, daily))
+	return c.Type("html").SendString(metricsPage(summary, byModelDisp, byNode, topErrors, daily))
 }
 
 func (s *Server) auditPage(c fiber.Ctx) error {

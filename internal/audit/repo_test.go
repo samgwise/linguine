@@ -76,6 +76,47 @@ func TestRepoInsertAndRecentRoundTrip(t *testing.T) {
 	}
 }
 
+func TestRepoCarriesKeyNameAndError(t *testing.T) {
+	repo, _, _ := newTestRepo(t)
+	defer repo.Close()
+
+	repo.Record(Entry{NodeID: "node-1", ModelRequested: "m", ModelServed: "m", StatusCode: 200})
+	repo.Record(Entry{
+		APIKeyID:       "key-1",
+		KeyName:        "sciwand",
+		NodeID:         "node-1",
+		ModelRequested: "glm",
+		ModelServed:    "glm",
+		ErrorMessage:   "engine: upstream returned status 400: bad template",
+		StatusCode:     502,
+	})
+	time.Sleep(700 * time.Millisecond)
+
+	got, err := repo.Recent(context.Background(), 10, "")
+	if err != nil {
+		t.Fatalf("recent: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("records: got %d want 2", len(got))
+	}
+	// Newest first: the failed row carries the reason and the key's name.
+	failed := got[0]
+	if failed.StatusCode != 502 {
+		t.Errorf("status: got %d want 502", failed.StatusCode)
+	}
+	if failed.KeyName != "sciwand" {
+		t.Errorf("key name: got %q want sciwand", failed.KeyName)
+	}
+	if failed.ErrorMessage != "engine: upstream returned status 400: bad template" {
+		t.Errorf("error message: got %q", failed.ErrorMessage)
+	}
+	// Success rows carry neither.
+	ok := got[1]
+	if ok.KeyName != "" || ok.ErrorMessage != "" {
+		t.Errorf("success rows must carry no name/error, got %q/%q", ok.KeyName, ok.ErrorMessage)
+	}
+}
+
 func TestRepoRecentFiltersByNode(t *testing.T) {
 	repo, _, _ := newTestRepo(t)
 	defer repo.Close()

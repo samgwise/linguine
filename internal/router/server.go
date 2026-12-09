@@ -531,6 +531,13 @@ func (s *Server) handleIngress(path string) func(fiber.Ctx) error {
 			if model != "" {
 				message = fmt.Sprintf("no worker serving model %q", model)
 			}
+			s.recordAudit(auditContext{
+				apiKeyID:    ak.ID,
+				keyName:     ak.Name,
+				modelReq:    modelRequested,
+				modelServed: model,
+				start:       time.Now(),
+			}, fiber.StatusServiceUnavailable, message)
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": fiber.Map{"message": message}})
 		}
 		reqID := uuid.NewString()
@@ -548,10 +555,16 @@ func (s *Server) handleIngress(path string) func(fiber.Ctx) error {
 		env := &protocol.Envelope{ReqID: reqID, Path: path, ContentType: contentType, Payload: body}
 		if err := s.nng.SendTo(node.pipe, env.Encode()); err != nil {
 			s.sessions.Delete(reqID)
+			s.recordAudit(auditContext{
+				apiKeyID: ak.ID, keyName: ak.Name, nodeID: node.id,
+				modelReq: modelRequested, modelServed: model,
+				start: time.Now(),
+			}, fiber.StatusBadGateway, "dispatch failed")
 			return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": fiber.Map{"message": "dispatch failed"}})
 		}
 		ac := auditContext{
 			apiKeyID: ak.ID,
+			keyName:  ak.Name,
 			nodeID:   node.id,
 			modelReq: modelRequested,
 			// Attribute per request, not per heartbeat: the dispatch target is
@@ -596,7 +609,7 @@ func (s *Server) streamResponse(c fiber.Ctx, reqID string, node *nodeEntry, ch c
 				// connection forever, and tell the worker to stop generating.
 				fmt.Fprintf(w, "data: {\"error\":{\"message\":\"upstream idle timeout\"}}\n\n")
 				_ = w.Flush()
-				s.recordAudit(ac, fiber.StatusGatewayTimeout)
+				s.recordAudit(ac, fiber.StatusGatewayTimeout, "upstream idle timeout")
 				s.abortDispatch(node, reqID, "upstream idle timeout")
 				return
 			}
@@ -618,17 +631,17 @@ func (s *Server) streamResponse(c fiber.Ctx, reqID string, node *nodeEntry, ch c
 				if err := w.Flush(); err != nil {
 					// Client disconnected mid-stream; record the audit as 502,
 					// stop, and let the worker cancel the upstream request.
-					s.recordAudit(ac, fiber.StatusBadGateway)
+					s.recordAudit(ac, fiber.StatusBadGateway, "client disconnected")
 					s.abortDispatch(node, reqID, "client disconnected")
 					return
 				}
 			case protocol.FrameTypeEOF:
-				s.recordAudit(ac, fiber.StatusOK)
+				s.recordAudit(ac, fiber.StatusOK, "")
 				return
 			case protocol.FrameTypeError:
 				fmt.Fprintf(w, "data: {\"error\":{\"message\":%q}}\n\n", string(f.Payload))
 				_ = w.Flush()
-				s.recordAudit(ac, fiber.StatusBadGateway)
+				s.recordAudit(ac, fiber.StatusBadGateway, string(f.Payload))
 				return
 			}
 		}
@@ -643,7 +656,7 @@ func (s *Server) bufferedResponse(c fiber.Ctx, reqID string, node *nodeEntry, ch
 	for {
 		f, timedOut := s.nextFrame(idle, ch)
 		if timedOut {
-			s.recordAudit(ac, fiber.StatusGatewayTimeout)
+			s.recordAudit(ac, fiber.StatusGatewayTimeout, "upstream idle timeout")
 			s.abortDispatch(node, reqID, "upstream idle timeout")
 			return c.Status(fiber.StatusGatewayTimeout).JSON(fiber.Map{"error": fiber.Map{"message": "upstream idle timeout"}})
 		}
@@ -662,10 +675,10 @@ func (s *Server) bufferedResponse(c fiber.Ctx, reqID string, node *nodeEntry, ch
 					ac.modelServed = meta.Model
 				}
 			}
-			s.recordAudit(ac, fiber.StatusOK)
+			s.recordAudit(ac, fiber.StatusOK, "")
 			return c.Status(fiber.StatusOK).Send(buf.Bytes())
 		case protocol.FrameTypeError:
-			s.recordAudit(ac, fiber.StatusBadGateway)
+			s.recordAudit(ac, fiber.StatusBadGateway, string(f.Payload))
 			return c.Status(fiber.StatusBadGateway).JSON(fiber.Map{"error": fiber.Map{"message": string(f.Payload)}})
 		}
 	}
@@ -698,7 +711,10 @@ func isStream(body []byte) bool {
 // per-request ground truth. Endpoints whose engines report no usage (some
 // audio forms) record zeros — best-effort by design.
 type auditContext struct {
-	apiKeyID    string
+	apiKeyID string
+	// keyName is the authenticated key's human-readable name, stamped at
+	// dispatch so the dashboard reads "sciwand", not an 8-char id.
+	keyName     string
 	nodeID      string
 	modelReq    string
 	modelServed string
@@ -714,7 +730,10 @@ type auditContext struct {
 	ttftMs           int
 }
 
-func (s *Server) recordAudit(ac auditContext, status int) {
+// recordAudit writes the request's audit row. errorMessage is empty for
+// successful requests and otherwise the exact reason the client received,
+// so the dashboard's audit row always explains its own status.
+func (s *Server) recordAudit(ac auditContext, status int, errorMessage string) {
 	if s.audit == nil {
 		return
 	}
@@ -724,9 +743,11 @@ func (s *Server) recordAudit(ac auditContext, status int) {
 	}
 	s.audit.Record(audit.Entry{
 		APIKeyID:         ac.apiKeyID,
+		KeyName:          ac.keyName,
 		NodeID:           ac.nodeID,
 		ModelRequested:   ac.modelReq,
 		ModelServed:      served,
+		ErrorMessage:     errorMessage,
 		PromptTokens:     ac.promptTokens,
 		CompletionTokens: ac.completionTokens,
 		TTFTMs:           ac.ttftMs,

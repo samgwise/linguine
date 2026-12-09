@@ -16,10 +16,18 @@ import (
 
 // Entry is one request audit record.
 type Entry struct {
-	APIKeyID         string
-	NodeID           string
-	ModelRequested   string
-	ModelServed      string
+	APIKeyID string
+	// KeyName is the authenticated key's human-readable name, captured at
+	// request time (point-in-time truth; the dashboard reads "sciwand",
+	// not an 8-char id). Empty for unauthenticated or pre-migration rows.
+	KeyName        string
+	NodeID         string
+	ModelRequested string
+	ModelServed    string
+	// ErrorMessage carries the failure reason for 4xx/5xx rows — the same
+	// text the client received (engine error body, dispatch failure,
+	// no-worker reason) — so an audit row explains its own status.
+	ErrorMessage     string
 	PromptTokens     int
 	CompletionTokens int
 	TTFTMs           int
@@ -110,10 +118,10 @@ func (r *Repo) insertBatch(batch []Entry) error {
 	}
 	stmt, err := tx.Prepare(
 		`INSERT INTO request_audit_logs
-		   (api_key_id, node_id, model_requested, model_served,
-		    prompt_tokens, completion_tokens, ttft_ms, total_duration_ms,
+		   (api_key_id, api_key_name, node_id, model_requested, model_served,
+		    error_message, prompt_tokens, completion_tokens, ttft_ms, total_duration_ms,
 		    was_streamed, was_model_swapped, status_code)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
 	if err != nil {
 		_ = tx.Rollback()
 		return fmt.Errorf("prepare: %w", err)
@@ -121,10 +129,10 @@ func (r *Repo) insertBatch(batch []Entry) error {
 	defer stmt.Close()
 	for _, e := range batch {
 		if _, err := stmt.Exec(
-			nullable(e.APIKeyID), nullable(e.NodeID),
+			nullable(e.APIKeyID), nullable(e.KeyName), nullable(e.NodeID),
 			e.ModelRequested, e.ModelServed,
-			e.PromptTokens, e.CompletionTokens,
-			nullableInt(e.TTFTMs), nullableInt(e.TotalDurationMs),
+			nullable(e.ErrorMessage),
+			e.PromptTokens, e.CompletionTokens, nullableInt(e.TTFTMs), nullableInt(e.TotalDurationMs),
 			e.WasStreamed, e.WasModelSwapped, e.StatusCode,
 		); err != nil {
 			_ = tx.Rollback()
@@ -151,8 +159,8 @@ func (r *Repo) Recent(ctx context.Context, limit int, nodeID string) ([]Entry, e
 	if limit <= 0 {
 		limit = 50
 	}
-	q := `SELECT api_key_id, node_id, model_requested, model_served,
-	              prompt_tokens, completion_tokens, ttft_ms, total_duration_ms,
+	q := `SELECT api_key_id, api_key_name, node_id, model_requested, model_served,
+	              error_message, prompt_tokens, completion_tokens, ttft_ms, total_duration_ms,
 	              was_streamed, was_model_swapped, status_code, created_at
 	       FROM request_audit_logs`
 	args := []any{}
@@ -170,18 +178,20 @@ func (r *Repo) Recent(ctx context.Context, limit int, nodeID string) ([]Entry, e
 	var out []Entry
 	for rows.Next() {
 		var e Entry
-		var apiKeyID, nodeIDCol sql.NullString
+		var apiKeyID, keyName, nodeIDCol, errorMessage sql.NullString
 		var ttft, total sql.NullInt64
 		var created sql.NullTime
 		if err := rows.Scan(
-			&apiKeyID, &nodeIDCol, &e.ModelRequested, &e.ModelServed,
-			&e.PromptTokens, &e.CompletionTokens, &ttft, &total,
+			&apiKeyID, &keyName, &nodeIDCol, &e.ModelRequested, &e.ModelServed,
+			&errorMessage, &e.PromptTokens, &e.CompletionTokens, &ttft, &total,
 			&e.WasStreamed, &e.WasModelSwapped, &e.StatusCode, &created,
 		); err != nil {
 			return nil, fmt.Errorf("audit: scan: %w", err)
 		}
 		e.APIKeyID = apiKeyID.String
+		e.KeyName = keyName.String
 		e.NodeID = nodeIDCol.String
+		e.ErrorMessage = errorMessage.String
 		if ttft.Valid {
 			e.TTFTMs = int(ttft.Int64)
 		}

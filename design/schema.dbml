@@ -105,6 +105,8 @@ Table request_audit_logs {
   node_id            text [ref: > nodes.id, note: 'Worker node that served the inference']
   model_requested    text [not null]
   model_served       text [not null, note: 'Per-request attribution: the model the engine echoed back, else the dispatch target — never the node\'s heartbeat active-model label, which is stale and meaningless for multi-engine nodes']
+  api_key_name       text [note: 'Point-in-time name of the key that made the request, captured from the authenticated key at request time; NULL for unauthenticated or pre-migration rows']
+  error_message      text [note: "Failure reason for 4xx/5xx rows — the same text the client received (engine error body, dispatch failure, no-worker reason); NULL for successful rows"]
   prompt_tokens      integer [default: 0]
   completion_tokens  integer [default: 0]
   ttft_ms            integer [note: 'Time To First Token in milliseconds']

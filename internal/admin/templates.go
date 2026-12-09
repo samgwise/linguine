@@ -27,6 +27,9 @@ var funcMap = template.FuncMap{
 	"fmtTime": func(t time.Time) string { return t.Format(time.RFC3339) },
 	"lower":   strings.ToLower,
 	"orDash":  orDash,
+	// truncate shortens long error messages for table cells; the full text
+	// rides the title attribute.
+	"truncate": truncate,
 	// never reports whether a token's expiry is so far in the future that it
 	// is effectively non-expiring (EnrollmentRepo stores 100 years out for
 	// ttl == 0 rather than a NULL expiry).
@@ -323,37 +326,39 @@ func modelAliasesPage(entries []alias.Entry, errFlash string) string {
 }
 
 // metricsData is the structured payload for the metrics page: windowed
-// totals with the error rate precomputed, plus the per-model, per-node and
-// daily aggregates. ByModel rows carry their models resolved to public
-// (alias) labels.
+// totals with the error rate precomputed, plus the per-model, per-node,
+// per-error and daily aggregates. ByModel rows carry their models resolved
+// to public (alias) labels.
 type metricsData struct {
 	pageData
-	Summary  audit.Summary
-	ErrorPct float64
-	ByModel  []modelRowDisplay
-	ByNode   []audit.NodeRow
-	Daily    []audit.DailyRow
+	Summary   audit.Summary
+	ErrorPct  float64
+	ByModel   []modelRowDisplay
+	ByNode    []audit.NodeRow
+	TopErrors []audit.ErrorRow
+	Daily     []audit.DailyRow
 }
 
-func metricsPage(summary audit.Summary, byModel []modelRowDisplay, byNode []audit.NodeRow, daily []audit.DailyRow) string {
+func metricsPage(summary audit.Summary, byModel []modelRowDisplay, byNode []audit.NodeRow, topErrors []audit.ErrorRow, daily []audit.DailyRow) string {
 	var errPct float64
 	if summary.Requests > 0 {
 		errPct = float64(summary.Errors) / float64(summary.Requests) * 100
 	}
 	return renderPage(metricsTmpl, metricsData{
-		pageData: pageData{Title: "Metrics"},
-		Summary:  summary,
-		ErrorPct: errPct,
-		ByModel:  byModel,
-		ByNode:   byNode,
-		Daily:    daily,
+		pageData:  pageData{Title: "Metrics"},
+		Summary:   summary,
+		ErrorPct:  errPct,
+		ByModel:   byModel,
+		ByNode:    byNode,
+		TopErrors: topErrors,
+		Daily:     daily,
 	})
 }
 
 // metricsPanels renders the metrics cards and tables without page chrome —
 // the fragment the 30s htmx self-poll swaps in. Defined as a separate
 // template embedded in the full page so poll and page stay in sync.
-func metricsPanels(summary audit.Summary, byModel []modelRowDisplay, byNode []audit.NodeRow, daily []audit.DailyRow) string {
+func metricsPanels(summary audit.Summary, byModel []modelRowDisplay, byNode []audit.NodeRow, topErrors []audit.ErrorRow, daily []audit.DailyRow) string {
 	var b strings.Builder
 	tmpl := template.Must(template.Must(base.Clone()).Parse(metricsPanelsSource))
 	var errPct float64
@@ -361,12 +366,13 @@ func metricsPanels(summary audit.Summary, byModel []modelRowDisplay, byNode []au
 		errPct = float64(summary.Errors) / float64(summary.Requests) * 100
 	}
 	if err := tmpl.ExecuteTemplate(&b, "metrics_panels", metricsData{
-		pageData: pageData{Title: "Metrics"},
-		Summary:  summary,
-		ErrorPct: errPct,
-		ByModel:  byModel,
-		ByNode:   byNode,
-		Daily:    daily,
+		pageData:  pageData{Title: "Metrics"},
+		Summary:   summary,
+		ErrorPct:  errPct,
+		ByModel:   byModel,
+		ByNode:    byNode,
+		TopErrors: topErrors,
+		Daily:     daily,
 	}); err != nil {
 		return "admin: render error: " + err.Error()
 	}
@@ -402,6 +408,15 @@ const metricsPanelsSource = `{{define "metrics_panels"}}
 <tr><td>{{.Node | orDash}}</td><td>{{.Requests}}</td><td>{{.Errors}}</td><td>{{.PromptTokens}}</td><td>{{.CompletionTokens}}</td><td>{{printf "%.0f" .AvgTTFTMs}}</td><td>{{printf "%.0f" .AvgDurationMs}}</td><td>{{.MaxDurationMs}}</td><td>{{printf "%.1f" .RealizedTPS}}</td></tr>
 {{- end}}
 </tbody></table>
+<h2>Top errors (24h)</h2>
+<table><thead><tr><th>Error</th><th>Requests</th><th>Last seen</th></tr></thead><tbody>
+{{- if not .TopErrors}}
+<tr><td colspan="3" class="muted">No errors recorded in this window.</td></tr>
+{{- end}}
+{{range .TopErrors}}
+<tr><td class="muted" title="{{.Message}}">{{.Message | truncate}}</td><td>{{.Requests}}</td><td>{{.LastSeen}}</td></tr>
+{{- end}}
+</tbody></table>
 <h2>Daily volume (14 days)</h2>
 <table><thead><tr><th>Day (UTC)</th><th>Requests</th><th>Errors</th><th>Prompt tok</th><th>Completion tok</th></tr></thead><tbody>
 {{- if not .Daily}}
@@ -434,6 +449,16 @@ func auditPage(entries []auditEntryDisplay, adminEvents []audit.AdminEvent) stri
 		Entries:     entries,
 		AdminEvents: adminEvents,
 	})
+}
+
+// truncate shortens s to 100 runes for a table cell, appending an ellipsis
+// when cut. Rune-safe: engine error bodies may carry any bytes.
+func truncate(s string) string {
+	runes := []rune(s)
+	if len(runes) > 100 {
+		return string(runes[:100]) + "…"
+	}
+	return s
 }
 
 func orDash(s string) string {
@@ -521,12 +546,12 @@ const nodeDetailSource = `{{define "content"}}
 
 const auditSource = `{{define "content"}}
 <h1>Request audit log</h1>
-<table><thead><tr><th>Time</th><th>API key</th><th>Node</th><th>Model req / served</th><th>Streamed</th><th>Status</th><th>Duration (ms)</th></tr></thead><tbody>
+<table><thead><tr><th>Time</th><th>API key</th><th>Node</th><th>Model req / served</th><th>Streamed</th><th>Status</th><th>Error</th><th>Duration (ms)</th></tr></thead><tbody>
 {{- if not .Entries}}
-<tr><td colspan="7" class="muted">No requests recorded yet.</td></tr>
+<tr><td colspan="8" class="muted">No requests recorded yet.</td></tr>
 {{- end}}
 {{range .Entries}}
-<tr><td>{{.CreatedAt | fmtTime}}</td><td class="muted">{{.APIKeyID | shortID}}</td><td>{{.NodeID | orDash}}</td><td>{{.ModelRequested | orDash}} / {{if .Served.Raw}}{{.Served.Name}} <span class="alias-chip" title="alias for {{.Served.Raw}}">alias</span>{{else}}{{.Served.Name | orDash}}{{end}}</td><td>{{.WasStreamed}}</td><td>{{.StatusCode}}</td><td>{{.TotalDurationMs}}</td></tr>
+<tr><td>{{.CreatedAt | fmtTime}}</td><td class="muted" title="{{.APIKeyID}}">{{if .KeyName}}{{.KeyName}}{{else}}{{.APIKeyID | shortID}}{{end}}</td><td>{{.NodeID | orDash}}</td><td>{{.ModelRequested | orDash}} / {{if .Served.Raw}}{{.Served.Name}} <span class="alias-chip" title="alias for {{.Served.Raw}}">alias</span>{{else}}{{.Served.Name | orDash}}{{end}}</td><td>{{.WasStreamed}}</td><td>{{.StatusCode}}</td><td class="muted" title="{{.ErrorMessage}}">{{.ErrorMessage | truncate | orDash}}</td><td>{{.TotalDurationMs}}</td></tr>
 {{- end}}
 </tbody></table>
 <h2>Admin auth events</h2>
