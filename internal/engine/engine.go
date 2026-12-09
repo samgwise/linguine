@@ -76,8 +76,13 @@ func (e *ProxyEngine) Proxy(ctx context.Context, path string, contentType string
 		return nil, fmt.Errorf("engine: upstream request: %w", err)
 	}
 	if resp.StatusCode >= 400 {
+		// Carry a snippet of the engine's error body back to the caller: a
+		// 502 surfacing as "engine: upstream returned status 400" gives an
+		// operator nothing, while the body (llama-server's template error,
+		// validation message, ...) names the actual fault.
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		resp.Body.Close()
-		return nil, fmt.Errorf("engine: upstream returned status %d", resp.StatusCode)
+		return nil, fmt.Errorf("engine: upstream returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
 	}
 	return resp.Body, nil
 }

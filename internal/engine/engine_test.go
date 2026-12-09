@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/samgw/linguine/internal/protocol"
@@ -54,6 +55,30 @@ func TestProxyEngineUpstreamError(t *testing.T) {
 	eng := NewProxyEngine(srv.URL)
 	if _, err := eng.Proxy(context.Background(), "", "application/json", []byte(`{}`)); err == nil {
 		t.Error("expected error for upstream 500")
+	}
+}
+
+// TestProxyEngineUpstreamErrorCarriesBody checks that an engine rejection's
+// response body is carried into the error. The worker forwards just this text
+// and the router turns it into the client's 502 message — without it, a
+// refusal like llama-server's template or context errors is invisible to
+// everyone downstream of the worker.
+func TestProxyEngineUpstreamErrorCarriesBody(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `"the request exceeds the available context size"`, http.StatusBadRequest)
+	}))
+	defer srv.Close()
+
+	eng := NewProxyEngine(srv.URL)
+	_, err := eng.Proxy(context.Background(), "", "application/json", []byte(`{}`))
+	if err == nil {
+		t.Fatal("expected error for upstream 400")
+	}
+	if !strings.Contains(err.Error(), "status 400") {
+		t.Errorf("error should carry the upstream status: %v", err)
+	}
+	if !strings.Contains(err.Error(), "the request exceeds the available context size") {
+		t.Errorf("error should carry the engine's error body: %v", err)
 	}
 }
 
