@@ -141,6 +141,8 @@ end-to-end before deploying across machines.
 listen = "0.0.0.0:8443"   # public /v1 ingress
 body_limit = 33554432             # request body cap in bytes (default 32 MiB)
 stream_idle_timeout = "2m"        # give up on a silent proxied response (default 2m)
+cors_allowed_origins = []         # browser origins that may call /v1 (default: all)
+# cors_allowed_origins = ["https://chat.example.com"]  # restrict browser callers to one site
 
 [db]
 path = "linguine.db"

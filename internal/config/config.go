@@ -34,6 +34,13 @@ type HTTPConfig struct {
 	// inactivity timeout, not a total-duration cap: a healthy stream resets
 	// it on every chunk, however long the generation runs.
 	StreamIdleTimeout Duration `toml:"stream_idle_timeout"`
+	// CORSAllowedOrigins lists the origins whose browsers may call /v1
+	// cross-origin (Access-Control-Allow-Origin). Empty means all origins
+	// ("*"), the convention for OpenAI-compatible APIs: the ingress is
+	// key-gated, so CORS grants browsers the ability to read responses — it
+	// is not an access control. List specific origins (e.g.
+	// "https://app.example") to restrict which sites' browsers can call it.
+	CORSAllowedOrigins []string `toml:"cors_allowed_origins"`
 }
 
 // DBConfig is the embedded SQLite control-plane database.
@@ -145,6 +152,18 @@ func (c *RouterConfig) Validate() error {
 			return errors.New("config: http.tls.enabled requires cert_file and key_file")
 		}
 	}
+	for _, o := range c.HTTP.CORSAllowedOrigins {
+		if o == "*" {
+			continue
+		}
+		u, err := url.Parse(o)
+		// Origins carry scheme and host only: a path, query, fragment or
+		// userinfo can never match a browser's Origin header and only
+		// confuses the configuration.
+		if err != nil || u.Scheme == "" || u.Host == "" || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			return fmt.Errorf("config: http.cors_allowed_origins: %q must be \"*\" or an origin of the form scheme://host[:port]", o)
+		}
+	}
 	switch {
 	case strings.HasPrefix(c.NNG.Listen, "wss://"):
 		// wss:// terminates TLS in-process. cert/key are optional: when both
@@ -170,6 +189,7 @@ func applyRouterEnv(c *RouterConfig) {
 	envStr("LINGUINE_ROUTER_HTTP_TLS_CERT", &c.HTTP.TLS.CertFile)
 	envStr("LINGUINE_ROUTER_HTTP_TLS_KEY", &c.HTTP.TLS.KeyFile)
 	envStr("LINGUINE_ROUTER_HTTP_TLS_CA", &c.HTTP.TLS.CAFile)
+	envStrList("LINGUINE_ROUTER_HTTP_CORS_ALLOWED_ORIGINS", &c.HTTP.CORSAllowedOrigins)
 	envStr("LINGUINE_ROUTER_DB_PATH", &c.DB.Path)
 	envStr("LINGUINE_ROUTER_SIGNER_KEY_PATH", &c.Signer.KeyPath)
 	envStr("LINGUINE_ROUTER_NNG_LISTEN", &c.NNG.Listen)
@@ -555,6 +575,23 @@ func envStr(key string, dst *string) {
 	if v, ok := os.LookupEnv(key); ok {
 		*dst = v
 	}
+}
+
+// envStrList overrides a string list from a comma-separated env var. An
+// unset variable keeps the configured default; an empty value clears the
+// list (the consumer then applies its own wildcard default).
+func envStrList(key string, dst *[]string) {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return
+	}
+	var out []string
+	for _, part := range strings.Split(v, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	*dst = out
 }
 
 func envBool(key string, dst *bool) {

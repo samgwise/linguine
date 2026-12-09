@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v3"
+	"github.com/gofiber/fiber/v3/middleware/cors"
 	"github.com/google/uuid"
 	"go.nanomsg.org/mangos/v3"
 
@@ -59,6 +60,9 @@ type Deps struct {
 	// StreamIdleTimeout fails a proxied response that has gone silent; 0
 	// uses the default (defaultStreamIdleTimeout).
 	StreamIdleTimeout time.Duration
+	// CORSAllowedOrigins lists the browser origins allowed to call /v1
+	// cross-origin; empty allows all origins ("*"). See config.HTTPConfig.
+	CORSAllowedOrigins []string
 }
 
 // Server is the central control plane: a Fiber OpenAI-compatible ingress
@@ -73,6 +77,7 @@ type Server struct {
 	db          *sql.DB
 	aliases     *alias.Repo
 	nodes       *nodeRegistry
+	corsOrigins []string
 	sessions    sync.Map // reqID -> chan *protocol.Frame
 	app         *fiber.App
 	httpListen  string
@@ -116,6 +121,7 @@ func New(deps Deps) *Server {
 		audit:             deps.Audit,
 		db:                deps.DB,
 		aliases:           deps.Aliases,
+		corsOrigins:       deps.CORSAllowedOrigins,
 		nodes:             newNodeRegistry(stale, deps.DB),
 		app:               app,
 		httpListen:        deps.HTTPListen,
@@ -137,6 +143,12 @@ func (s *Server) DB() *sql.DB { return s.db }
 func (s *Server) AuditRepo() *audit.Repo { return s.audit }
 
 func (s *Server) registerRoutes() {
+	// CORS for browser callers: preflight OPTIONS is answered here (204)
+	// before the route table's 405, and cross-origin responses carry
+	// Access-Control-Allow-Origin. Requests without an Origin header (curl,
+	// server-to-server) pass through untouched. /v1 only — the admin
+	// dashboard is cookie-authenticated and must never be wildcard-CORS'd.
+	s.app.Use("/v1", corsMiddleware(s.corsOrigins))
 	s.app.Post(protocol.IngressChatCompletions, s.handleIngress(protocol.IngressChatCompletions))
 	s.app.Post(protocol.IngressAudioTranscriptions, s.handleIngress(protocol.IngressAudioTranscriptions))
 	s.app.Post(protocol.IngressEmbeddings, s.handleIngress(protocol.IngressEmbeddings))
@@ -190,6 +202,25 @@ func (s *Server) handleModels(c fiber.Ctx) error {
 		}
 	}
 	return c.JSON(modelsList{Object: "list", Data: data})
+}
+
+// corsMiddleware builds the /v1 CORS layer: browsers may call the
+// OpenAI-compatible ingress cross-origin with a Bearer key, exactly as they
+// call any OpenAI-compatible API. The ingress is key-gated — CORS grants
+// browsers the ability to read responses, it is not an access control — so
+// an empty origin list defaults to the wildcard. Only what the ingress
+// serves is allowed; the middleware echoes the client's requested headers
+// on preflights. The modest max-age keeps preflight chatter out of per-IP
+// request budgets (WAF rate limits count every request).
+func corsMiddleware(allowedOrigins []string) fiber.Handler {
+	cfg := cors.Config{
+		AllowMethods: []string{fiber.MethodGet, fiber.MethodPost, fiber.MethodHead},
+		MaxAge:       300,
+	}
+	if len(allowedOrigins) > 0 {
+		cfg.AllowOrigins = allowedOrigins
+	} // else: the middleware's wildcard default — every origin allowed
+	return cors.New(cfg)
 }
 
 // addPublicModel appends one model to the /v1/models response under its
