@@ -52,10 +52,11 @@ jobs:
           LDFLAGS="-s -w -X main.version=${GITHUB_REF_NAME}"
           go build -trimpath -ldflags "$LDFLAGS" -o dist/linguine${{ matrix.ext }} ./cmd/linguine
           go build -trimpath -ldflags "$LDFLAGS" -o dist/linguine-worker${{ matrix.ext }} ./cmd/worker
+          go build -trimpath -ldflags "$LDFLAGS" -o dist/linguine-facade${{ matrix.ext }} ./cmd/linguine-facade
       - name: Tarball + checksum
         run: |
           cd dist
-          tar -czf linguine-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz linguine${{ matrix.ext }} linguine-worker${{ matrix.ext }}
+          tar -czf linguine-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz linguine${{ matrix.ext }} linguine-worker${{ matrix.ext }} linguine-facade${{ matrix.ext }}
           shasum -a 256 linguine-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz \
             > linguine-${{ matrix.goos }}-${{ matrix.goarch }}.tar.gz.sha256
       - uses: actions/upload-artifact@v6

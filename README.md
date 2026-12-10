@@ -4,7 +4,9 @@ A self-hosted, zero-trust control plane for proxying local OpenAI-compatible
 LLM endpoints to a secure public address. A single Go binary runs the
 **router** (public `/v1` ingress + worker mesh); a second binary runs the
 **worker** daemon on each GPU machine, dialling outbound so it works behind
-NAT. An HTMX **admin dashboard** watches the fleet.
+NAT. A third binary, the **facade**, runs on client machines as a local
+Ollama/OpenAI endpoint in front of the router. An HTMX **admin dashboard**
+watches the fleet.
 
 ```
 [ Client ] ── POST /v1/chat/completions ─▶ [ Router (public) ]
@@ -24,11 +26,12 @@ NAT. An HTMX **admin dashboard** watches the fleet.
 ## Build
 
 ```sh
-go build ./cmd/linguine   # router + admin CLI
-go build ./cmd/worker    # worker daemon
+go build ./cmd/linguine         # router + admin CLI
+go build ./cmd/worker           # worker daemon
+go build ./cmd/linguine-facade  # local client endpoint (Ollama/OpenAI)
 ```
 
-Both binaries are self-contained (CGO-free SQLite via `modernc.org/sqlite`).
+All binaries are self-contained (CGO-free SQLite via `modernc.org/sqlite`).
 
 ## Deploying from CI (rolling latest)
 
@@ -434,6 +437,63 @@ curl https://router.example.com/v1/chat/completions \
 ```
 
 Streaming (`"stream": true`) returns SSE chunks; non-stream returns JSON.
+
+## Facade: local Ollama/OpenAI endpoint
+
+Tools hard-wired to Ollama's native API (desktop apps, IDE plugins, web
+UIs) cannot call the OpenAI-shaped `/v1` ingress directly. The **facade**
+runs on the client machine: one local listener speaks both Ollama's
+`/api/*` API and the OpenAI `/v1` API, attaches a client key, and forwards
+everything to the router. The paths never collide, so one listener serves
+both dialects.
+
+```sh
+linguine admin create-key --name "laptop-facade"   # client key (sk-mesh-…)
+linguine-facade --router https://router.example.com --api-key sk-mesh-…
+```
+
+The listener defaults to `127.0.0.1:11434` (Ollama's default port, so
+Ollama-native tools work unchanged). Point tools at it:
+
+- **Ollama clients:** base URL `http://localhost:11434`. `chat`,
+  `generate`, `tags`, `embed`, `embeddings`, `show` and `version` are
+  served; `/api/ps` and model management (`pull`, `push`, `copy`,
+  `delete`, blobs) answer 501 with a clear error — the fleet is
+  operator-managed and the facade is a read-only proxy.
+- **OpenAI clients:** base URL `http://localhost:11434/v1`, any API key
+  (the facade replaces the caller's Authorization header with its own).
+  Everything is forwarded as-is, including SSE streaming.
+
+Ollama streaming (newline-delimited JSON) is translated from the router's
+SSE frames, with the engine's token usage folded into the final chunk's
+`eval_count`/`prompt_eval_count` stats. Ollama `options` map where OpenAI
+fields exist (`temperature`, `top_p`, `top_k`, `seed`, `num_predict` →
+`max_tokens`, `stop`), inline message `images` become OpenAI image content
+parts, and `format: "json"` becomes `response_format: json_object`.
+
+`facade.toml`:
+
+```toml
+listen = "127.0.0.1:11434"   # move this if a real Ollama runs locally
+router_url = "https://router.example.com"
+api_key = "sk-mesh-…"        # or api_key_file; mutually exclusive
+
+[router]
+# tls_ca_file = "/etc/linguine/router-ca.pem"   # private CA for the router cert
+
+[cors]
+# allowed_origins = ["http://localhost:3000"]   # browser tools; empty sends no CORS headers
+```
+
+Every field has a `LINGUINE_FACADE_*` env override and the common ones
+have CLI flags (flags win over env, env over the file). The facade has no
+inbound authentication — it forwards a held key — so it binds loopback by
+default, warns when bound wider, and sends no CORS headers unless origins
+are configured explicitly.
+
+Known limitations: no tool-call translation (`tools` requests are
+rejected with 400), no `/api/ps` hot-state view, and Ollama `raw` mode is
+forwarded as a plain user message without template emulation.
 
 ## Admin dashboard
 

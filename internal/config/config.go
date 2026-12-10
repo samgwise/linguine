@@ -234,24 +234,30 @@ type WorkerEngineConfig struct {
 // neither resolves to "" and its proxied requests carry no Authorization
 // header.
 func (e WorkerEngineConfig) ResolveAPIKey() (string, error) {
-	if e.APIKey != "" && e.APIKeyFile != "" {
-		return "", fmt.Errorf("config: engine %q: api_key and api_key_file are mutually exclusive", e.Name)
+	return resolveKeyPair("engine "+e.Name, e.APIKey, e.APIKeyFile)
+}
+
+// resolveKeyPair resolves an inline key / key-file pair: the inline value
+// when set, otherwise the trimmed contents of the file. scope names the
+// component in error messages (e.g. `engine "llama"`, `facade`).
+func resolveKeyPair(scope, key, keyFile string) (string, error) {
+	if key != "" && keyFile != "" {
+		return "", fmt.Errorf("config: %s: api_key and api_key_file are mutually exclusive", scope)
 	}
-	if e.APIKey != "" {
-		return e.APIKey, nil
-	}
-	if e.APIKeyFile != "" {
-		raw, err := os.ReadFile(e.APIKeyFile)
-		if err != nil {
-			return "", fmt.Errorf("config: read engine %q api key file %s: %w", e.Name, e.APIKeyFile, err)
-		}
-		key := strings.TrimSpace(string(raw))
-		if key == "" {
-			return "", fmt.Errorf("config: engine %q api key file %s is empty", e.Name, e.APIKeyFile)
-		}
+	if key != "" {
 		return key, nil
 	}
-	return "", nil
+	if keyFile != "" {
+		raw, err := os.ReadFile(keyFile)
+		if err != nil {
+			return "", fmt.Errorf("config: read %s api key file %s: %w", scope, keyFile, err)
+		}
+		key = strings.TrimSpace(string(raw))
+		if key == "" {
+			return "", fmt.Errorf("config: %s api key file %s is empty", scope, keyFile)
+		}
+	}
+	return key, nil
 }
 
 // Duration wraps time.Duration so TOML values can be written as strings
@@ -551,6 +557,94 @@ func applyWorkerEnv(c *WorkerConfig) {
 	envStr("LINGUINE_WORKER_ROUTER_HTTP_PROXY", &c.Router.HTTPProxy)
 	envStr("LINGUINE_WORKER_ENGINE_URL", &c.Engine.URL)
 	envStr("LINGUINE_WORKER_ENGINE_API_KEY", &c.Engine.APIKey)
+}
+
+// FacadeRouterConfig is the facade's view of the central router.
+type FacadeRouterConfig struct {
+	// TLSCAFile names a CA bundle for the router's certificate. Empty uses
+	// the system pool: a router with a publicly trusted certificate needs
+	// nothing here.
+	TLSCAFile string `toml:"tls_ca_file"`
+}
+
+// FacadeCORSConfig controls which browser origins may call the facade
+// cross-origin.
+type FacadeCORSConfig struct {
+	// AllowedOrigins lists browser origins allowed cross-origin access
+	// (e.g. "http://localhost:3000"), for browser tools pointed at the
+	// local listener. Unlike the router's key-gated ingress, the facade has
+	// no inbound authentication — it forwards a held key — so an empty list
+	// deliberately sends no CORS headers at all: browsers are denied by the
+	// same-origin policy unless the operator lists origins. "*" means
+	// every origin.
+	AllowedOrigins []string `toml:"allowed_origins"`
+}
+
+// FacadeConfig is the local client-side endpoint's configuration: it serves
+// Ollama's native API and the OpenAI /v1 API on one listener and forwards
+// everything to the router with a client key attached.
+type FacadeConfig struct {
+	Listen     string             `toml:"listen"`
+	RouterURL  string             `toml:"router_url"`
+	APIKey     string             `toml:"api_key"`
+	APIKeyFile string             `toml:"api_key_file"`
+	Router     FacadeRouterConfig `toml:"router"`
+	CORS       FacadeCORSConfig   `toml:"cors"`
+}
+
+func defaultFacadeConfig() *FacadeConfig {
+	return &FacadeConfig{
+		// Ollama's own default port, so Ollama-native clients work unchanged
+		// beyond the host. A real Ollama on the same machine must move one of
+		// the two.
+		Listen: "127.0.0.1:11434",
+	}
+}
+
+// LoadFacade reads a TOML config at path (optional), applies defaults and
+// then environment overrides. Validation is a separate exported step: the
+// facade's CLI flags override the loaded values, so main validates after
+// merging them.
+func LoadFacade(path string) (*FacadeConfig, error) {
+	cfg := defaultFacadeConfig()
+	if err := readTOML(path, cfg); err != nil {
+		return nil, err
+	}
+	applyFacadeEnv(cfg)
+	return cfg, nil
+}
+
+// Validate checks the facade's required fields.
+func (c *FacadeConfig) Validate() error {
+	if c.RouterURL == "" {
+		return errors.New("config: facade router_url is required")
+	}
+	u, err := url.Parse(c.RouterURL)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.Path != "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fmt.Errorf("config: facade router_url %q must be an http(s):// base URL without a path", c.RouterURL)
+	}
+	if c.APIKey != "" && c.APIKeyFile != "" {
+		return errors.New("config: facade api_key and api_key_file are mutually exclusive")
+	}
+	if c.APIKey == "" && c.APIKeyFile == "" {
+		return errors.New("config: facade api_key or api_key_file is required")
+	}
+	return nil
+}
+
+// ResolveAPIKey returns the facade's client key: the inline api_key when
+// set, otherwise the trimmed contents of api_key_file.
+func (c *FacadeConfig) ResolveAPIKey() (string, error) {
+	return resolveKeyPair("facade", c.APIKey, c.APIKeyFile)
+}
+
+func applyFacadeEnv(c *FacadeConfig) {
+	envStr("LINGUINE_FACADE_LISTEN", &c.Listen)
+	envStr("LINGUINE_FACADE_ROUTER_URL", &c.RouterURL)
+	envStr("LINGUINE_FACADE_API_KEY", &c.APIKey)
+	envStr("LINGUINE_FACADE_API_KEY_FILE", &c.APIKeyFile)
+	envStr("LINGUINE_FACADE_ROUTER_TLS_CA", &c.Router.TLSCAFile)
+	envStrList("LINGUINE_FACADE_CORS_ALLOWED_ORIGINS", &c.CORS.AllowedOrigins)
 }
 
 // readTOML decodes path into dst when it exists; a missing path is not an error.
