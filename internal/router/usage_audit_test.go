@@ -41,22 +41,33 @@ func usageStreamStub(t *testing.T, captured *string) *httptest.Server {
 	return srv
 }
 
-// waitForAudit polls the async audit writer until it has flushed at least
-// want entries, then returns them.
+// waitForAudit polls the async audit writer until the dispatched request's
+// entry has flushed, then returns the newest dispatched entries. The wait is
+// on the row's distinguishing mark — dispatched rows carry their node id —
+// and not the row count: waitForWorker's registration retries write 503
+// error rows (no node, no usage) ahead of the success, so counting rows can
+// return an error row and fail the content assertions on a slow runner
+// where the two batches flush apart.
 func waitForAudit(t *testing.T, h *testHarness, want int) []audit.Entry {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		entries, err := h.server.AuditRepo().Recent(context.Background(), want, "")
+		entries, err := h.server.AuditRepo().Recent(context.Background(), want+10, "")
 		if err != nil {
 			t.Fatalf("audit recent: %v", err)
 		}
-		if len(entries) >= want {
-			return entries
+		dispatched := make([]audit.Entry, 0, want)
+		for _, e := range entries {
+			if e.NodeID != "" {
+				dispatched = append(dispatched, e)
+			}
+		}
+		if len(dispatched) >= want {
+			return dispatched
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("audit count never reached %d", want)
+	t.Fatalf("audit never flushed %d dispatched entries", want)
 	return nil
 }
 
