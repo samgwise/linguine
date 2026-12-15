@@ -2,6 +2,7 @@ package resource
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os/exec"
@@ -17,6 +18,14 @@ const (
 // maxCommandOutput caps captured command output in error messages so a
 // chatty script cannot flood the worker log.
 const maxCommandOutput = 512
+
+// pipeCloseDelay bounds the wait for captured-output pipes to close after a
+// lifecycle command has exited. On Windows a start command that launches a
+// long-lived server (Start-Process, nohup-style) hands the pipe write ends
+// down to the server process, which holds them for its whole life; without
+// this bound the start command would never be seen to finish even though
+// the script itself exited promptly.
+const pipeCloseDelay = 5 * time.Second
 
 // ExecConfig is the operator-configured lifecycle for an exec-driven
 // resource. All commands are fixed argv arrays executed without a shell and
@@ -155,7 +164,17 @@ func (e *Exec) probeOnce(ctx context.Context) error {
 // the captured output.
 func (e *Exec) run(ctx context.Context, argv []string, role string) error {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	// A backgrounded server outliving the command inherits the output
+	// pipes and never closes them; give up on the tail of the output once
+	// the command itself has exited (see pipeCloseDelay).
+	cmd.WaitDelay = pipeCloseDelay
 	out, err := cmd.CombinedOutput()
+	// WaitDelay firing after a clean exit is not a command failure: the
+	// server deliberately outlives the script that launched it, and the
+	// command's own exit status is the verdict.
+	if err != nil && errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState.Success() {
+		err = nil
+	}
 	if err != nil {
 		return fmt.Errorf("resource: exec: %s command failed: %w (output: %s)", role, err, truncateOutput(out))
 	}
