@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jonboulle/clockwork"
+
 	"github.com/samgw/linguine/internal/fleet"
 	"github.com/samgw/linguine/internal/mesh"
 	"github.com/samgw/linguine/internal/protocol"
@@ -73,15 +75,24 @@ type nodeRegistry struct {
 	claims     map[string]*claimEntry
 	staleAfter time.Duration
 	db         *sql.DB
+	// clk drives every staleness and expiry comparison: heartbeat freshness,
+	// claim expiry, the offline sweeper, and model listing. Tests inject a
+	// clockwork.FakeClock and advance it, so staleness transitions are
+	// deterministic instead of sleep-paced.
+	clk clockwork.Clock
 }
 
-func newNodeRegistry(staleAfter time.Duration, db *sql.DB) *nodeRegistry {
+// newNodeRegistryWithClock builds the registry on the given clock — the real
+// clock in production, a clockwork.FakeClock in tests (advanced to walk
+// staleness windows deterministically).
+func newNodeRegistryWithClock(clk clockwork.Clock, staleAfter time.Duration, db *sql.DB) *nodeRegistry {
 	return &nodeRegistry{
 		byID:       make(map[string]*nodeEntry),
 		byPipe:     make(map[mesh.PipeID]*nodeEntry),
 		claims:     make(map[string]*claimEntry),
 		staleAfter: staleAfter,
 		db:         db,
+		clk:        clk,
 	}
 }
 
@@ -97,7 +108,7 @@ func (r *nodeRegistry) recordClaim(nodeID, reason, detail string, pipe mesh.Pipe
 	defer r.mu.Unlock()
 	// Expire stale claims opportunistically, then evict the oldest if the
 	// table is full (a flood of bogus node names must not grow it).
-	now := time.Now()
+	now := r.clk.Now()
 	for id, c := range r.claims {
 		if now.Sub(c.lastAttempt) > claimExpiry {
 			delete(r.claims, id)
@@ -126,7 +137,7 @@ func (r *nodeRegistry) recordClaim(nodeID, reason, detail string, pipe mesh.Pipe
 func (r *nodeRegistry) ClaimsSnapshot() []claimEntry {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := time.Now()
+	now := r.clk.Now()
 	out := make([]claimEntry, 0, len(r.claims))
 	for _, c := range r.claims {
 		if now.Sub(c.lastAttempt) <= claimExpiry {
@@ -169,7 +180,7 @@ func (r *nodeRegistry) upsert(e *nodeEntry) {
 // persist writes the node row and syncs the catalog table. It runs outside the
 // registry mutex so a slow write doesn't block selection.
 func (r *nodeRegistry) persist(e *nodeEntry) {
-	now := time.Now().UTC()
+	now := r.clk.Now().UTC()
 	if _, err := r.db.Exec(
 		`INSERT INTO nodes (id, token_id, status, active_model, last_heartbeat, updated_at)
 		 VALUES (?, ?, 'online', ?, ?, CURRENT_TIMESTAMP)
@@ -309,7 +320,7 @@ func (r *nodeRegistry) syncCatalog(e *nodeEntry) {
 func (r *nodeRegistry) staleIDs() []string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := time.Now()
+	now := r.clk.Now()
 	var out []string
 	for _, id := range r.order {
 		if now.Sub(r.byID[id].lastSeen) > r.staleAfter {
@@ -326,7 +337,7 @@ func (r *nodeRegistry) staleIDs() []string {
 func (r *nodeRegistry) selectLeastConnections() (*nodeEntry, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := time.Now()
+	now := r.clk.Now()
 	var best *nodeEntry
 	for _, id := range r.order {
 		e := r.byID[id]
@@ -379,7 +390,7 @@ func (r *nodeRegistry) selectNodeForModel(model string) (*nodeEntry, bool) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	now := time.Now()
+	now := r.clk.Now()
 	var best *nodeEntry
 	for _, id := range r.order {
 		e := r.byID[id]

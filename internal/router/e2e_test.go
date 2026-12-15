@@ -402,9 +402,13 @@ func TestE2ERetarget(t *testing.T) {
 		t.Errorf("request 1 should end with data: [DONE]:\n got %q", body)
 	}
 
-	// Stop worker A and wait for it to go stale so the router retargets to B.
+	// Stop worker A and advance the registry's clock past the staleness
+	// window so the router retargets to B. A's lastSeen freezes at its last
+	// heartbeat; B's keep arriving (stamped with the clock's current value),
+	// so only A goes stale — and any dispatch racing B's next heartbeat
+	// sees a 503 that waitForWorker retries.
 	dA.Close()
-	time.Sleep(stale + 250*time.Millisecond)
+	h.clk.Advance(stale + 250*time.Millisecond)
 
 	body, status = postStream(t, h, url)
 	if status != http.StatusOK {

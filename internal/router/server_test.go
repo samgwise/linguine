@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jonboulle/clockwork"
+
 	"github.com/samgw/linguine/internal/audit"
 	"github.com/samgw/linguine/internal/auth"
 	"github.com/samgw/linguine/internal/catalog"
@@ -40,6 +42,9 @@ type testHarness struct {
 	key         string // raw API key
 	nng         *mesh.Router
 	nngAddr     string
+	// clk is the registry's clock: a fake, advanced by tests that exercise
+	// staleness deterministically (no sleep-paced windows).
+	clk *clockwork.FakeClock
 }
 
 func setup(t *testing.T, staleAfter time.Duration) *testHarness {
@@ -51,6 +56,7 @@ func setup(t *testing.T, staleAfter time.Duration) *testHarness {
 // router's Deps (stream watchdog, body limit) before the server is built.
 func setupWithOptions(t *testing.T, staleAfter time.Duration, configure func(*Deps)) *testHarness {
 	t.Helper()
+	clk := clockwork.NewFakeClock()
 	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "router-test.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -81,6 +87,7 @@ func setupWithOptions(t *testing.T, staleAfter time.Duration, configure func(*De
 		HTTPListen:  "127.0.0.1:0",
 		TLS:         config.TLSFiles{},
 		StaleAfter:  staleAfter,
+		Clock:       clk,
 	}
 	if configure != nil {
 		configure(&deps)
@@ -93,7 +100,7 @@ func setupWithOptions(t *testing.T, staleAfter time.Duration, configure func(*De
 	}
 	return &testHarness{
 		server: srv, signer: signer, keys: keys, enrollments: enrollments, db: db,
-		key: raw, nng: nng, nngAddr: addr,
+		key: raw, nng: nng, nngAddr: addr, clk: clk,
 	}
 }
 

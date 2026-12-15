@@ -57,7 +57,7 @@ func TestModelsListRequiresAuth(t *testing.T) {
 // model name with the first claim winning, and stale nodes excluded.
 func TestModelsListUnion(t *testing.T) {
 	h := setup(t, 0)
-	now := time.Now()
+	now := h.server.nodes.clk.Now()
 	seedCatalog(t, h, "node-a", 1, now,
 		[]protocol.CatalogEntry{
 			{Name: "llama-3.1-8b", Provider: "ollama"},

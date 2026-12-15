@@ -7,6 +7,8 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"github.com/jonboulle/clockwork"
 )
 
 // Defaults for lifecycle policies the operator has not configured, mirroring
@@ -119,11 +121,23 @@ type Manager struct {
 	mu    sync.Mutex
 	res   map[string]*managed
 	order []string
+	// clk drives every timing decision: tickers for the Run loop and the
+	// drain poll, and the wall clock for idle/backoff/residency arithmetic.
+	// Tests inject a fake clock and advance it, so lifecycle transitions are
+	// deterministic instead of sleep-paced.
+	clk clockwork.Clock
 }
 
-// NewManager returns an empty Manager.
+// NewManager returns an empty Manager on the real clock.
 func NewManager() *Manager {
-	return &Manager{res: make(map[string]*managed)}
+	return &Manager{res: make(map[string]*managed), clk: clockwork.NewRealClock()}
+}
+
+// NewManagerWithClock returns an empty Manager driven by the given clock —
+// a clockwork.FakeClock in tests, advanced to walk tickers and deadlines
+// without sleeping.
+func NewManagerWithClock(clk clockwork.Clock) *Manager {
+	return &Manager{res: make(map[string]*managed), clk: clk}
 }
 
 // Register adds a resource in its driver-inspected initial state: unmanaged
@@ -329,11 +343,11 @@ func (m *Manager) Activate(ctx context.Context, name string) error {
 	} else {
 		r.failures = 0
 		r.backoffUntil = time.Time{}
-		now := time.Now()
+		now := m.clk.Now()
 		r.readySince = now
 		r.lastUsed = now
 		r.activations++
-		r.lastActivationMs = time.Since(started).Milliseconds()
+		r.lastActivationMs = m.clk.Now().Sub(started).Milliseconds()
 		m.setState(r, StateReady, "")
 	}
 	m.mu.Unlock()
@@ -394,7 +408,7 @@ func (m *Manager) backoffDeadline(r *managed) time.Time {
 	if window > max || window <= 0 {
 		window = max
 	}
-	return time.Now().Add(window)
+	return m.clk.Now().Add(window)
 }
 
 // expireBackoff moves a blocked resource whose backoff window has elapsed
@@ -404,7 +418,7 @@ func (m *Manager) expireBackoff(r *managed) {
 	if r.state != StateBlocked {
 		return
 	}
-	if time.Now().Before(r.backoffUntil) {
+	if m.clk.Now().Before(r.backoffUntil) {
 		return
 	}
 	m.setState(r, StateCold, "")
@@ -499,7 +513,7 @@ func (m *Manager) Deactivate(ctx context.Context, name string) error {
 // awaitDrain blocks until the resource's in-flight count reaches zero or
 // ctx is done.
 func (m *Manager) awaitDrain(ctx context.Context, name string) error {
-	ticker := time.NewTicker(20 * time.Millisecond)
+	ticker := m.clk.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		m.mu.Lock()
@@ -518,7 +532,7 @@ func (m *Manager) awaitDrain(ctx context.Context, name string) error {
 		select {
 		case <-ctx.Done():
 			return fmt.Errorf("%d request(s) still in-flight after shutdown timeout", n)
-		case <-ticker.C:
+		case <-ticker.Chan():
 		}
 	}
 }
@@ -538,11 +552,11 @@ func (m *Manager) Acquire(name string) (func(), error) {
 		return nil, fmt.Errorf("resource %q is %s; not accepting requests", name, r.state)
 	}
 	r.inflight++
-	r.lastUsed = time.Now()
+	r.lastUsed = m.clk.Now()
 	release := func() {
 		m.mu.Lock()
 		r.inflight--
-		r.lastUsed = time.Now()
+		r.lastUsed = m.clk.Now()
 		m.mu.Unlock()
 	}
 	return release, nil
@@ -554,7 +568,7 @@ func (m *Manager) Acquire(name string) (func(), error) {
 // never evicted: the operator's keep-warm intent outranks the idle policy.
 func (m *Manager) evictIdle(ctx context.Context) {
 	m.mu.Lock()
-	now := time.Now()
+	now := m.clk.Now()
 	type candidate struct {
 		name      string
 		idleAfter time.Duration
@@ -734,13 +748,13 @@ func (m *Manager) Run(ctx context.Context, interval time.Duration, workerIdle fu
 		m.warmStandbys(ctx, idle)
 	}
 	pass()
-	ticker := time.NewTicker(interval)
+	ticker := m.clk.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-ticker.Chan():
 			pass()
 		}
 	}

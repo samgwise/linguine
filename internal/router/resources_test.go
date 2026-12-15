@@ -33,7 +33,7 @@ func upsertWithResources(t *testing.T, r *nodeRegistry, id, tokenID string, cata
 		pipe:      11,
 		catalog:   catalog,
 		resources: resources,
-		lastSeen:  time.Now(),
+		lastSeen:  r.clk.Now(),
 	})
 }
 
@@ -72,7 +72,7 @@ func TestServerSnapshotCarriesResourceViews(t *testing.T) {
 			{Name: "whisper", State: "ready", Provider: "whisper", Models: []string{"whisper-large-v3-turbo"}},
 			{Name: "big-moe", State: "failed", Detail: "start timed out"},
 		},
-		lastSeen: time.Now(),
+		lastSeen: h.server.nodes.clk.Now(),
 	})
 	views := h.server.NodesSnapshot()
 	if len(views) != 1 || len(views[0].Resources) != 2 {
@@ -156,7 +156,7 @@ func TestResourceClaimsFirstResourceWins(t *testing.T) {
 
 func TestSelectNodeForModelPrefersHotOverCold(t *testing.T) {
 	r := newTestRegistry(t, time.Minute)
-	now := time.Now()
+	now := r.clk.Now()
 	// Both nodes claim the model; only node-hot has it resident.
 	r.upsert(&nodeEntry{
 		id: "node-hot", pipe: 1, activeRequests: 5, lastSeen: now,
@@ -175,7 +175,7 @@ func TestSelectNodeForModelPrefersHotOverCold(t *testing.T) {
 
 func TestSelectNodeForModelColdFallback(t *testing.T) {
 	r := newTestRegistry(t, time.Minute)
-	now := time.Now()
+	now := r.clk.Now()
 	r.upsert(&nodeEntry{
 		id: "node-cold", pipe: 1, activeRequests: 0, lastSeen: now,
 		resources: []protocol.ResourceEntry{

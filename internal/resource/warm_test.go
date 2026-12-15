@@ -5,6 +5,8 @@ import (
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/jonboulle/clockwork"
 )
 
 // waitForResourceState polls until the named resource reaches the wanted
@@ -52,7 +54,8 @@ func TestWarmStandbyDefersWhenBusy(t *testing.T) {
 }
 
 func TestWarmStandbyIsNeverIdleEvicted(t *testing.T) {
-	m := NewManager()
+	clk := clockwork.NewFakeClock()
+	m := NewManagerWithClock(clk)
 	if err := m.Register(context.Background(), Config{
 		Name:           "standby",
 		Driver:         &idleDriver{},
@@ -64,9 +67,9 @@ func TestWarmStandbyIsNeverIdleEvicted(t *testing.T) {
 	if err := m.Activate(context.Background(), "standby"); err != nil {
 		t.Fatalf("activate: %v", err)
 	}
-	time.Sleep(40 * time.Millisecond) // idle far past the eviction threshold
+	// Idle far past the eviction threshold: warm standbys must survive it.
+	clk.Advance(time.Minute)
 	m.evictIdle(context.Background())
-	time.Sleep(50 * time.Millisecond)
 	if state, _ := m.StateOf("standby"); state != StateReady {
 		t.Errorf("warm standby must not be idle-evicted: got %s want ready", state)
 	}
@@ -132,7 +135,8 @@ func TestDemandActivationStillFailsOnActiveNonWarmConflict(t *testing.T) {
 func TestWarmActivationFailureBacksOffThenRetries(t *testing.T) {
 	ctx := context.Background()
 	d := &fakeDriver{activateErr: errors.New("start exploded"), inspectState: StateCold}
-	m := NewManager()
+	clk := clockwork.NewFakeClock()
+	m := NewManagerWithClock(clk)
 	if err := m.Register(ctx, Config{
 		Name:           "standby",
 		Driver:         d,
@@ -145,9 +149,10 @@ func TestWarmActivationFailureBacksOffThenRetries(t *testing.T) {
 	m.warmStandbys(ctx, true)
 	waitForResourceState(t, m, "standby", StateBlocked)
 
-	// While blocked, later passes leave it alone (no hammering).
+	// While blocked inside the backoff window, later passes leave it alone
+	// (no hammering) — walk the clock partway, not past, the window.
 	m.warmStandbys(ctx, true)
-	time.Sleep(10 * time.Millisecond)
+	clk.Advance(10 * time.Millisecond)
 	if state, _ := m.StateOf("standby"); state != StateBlocked {
 		t.Errorf("blocked standby must stay blocked inside the backoff window: got %s", state)
 	}
@@ -155,6 +160,7 @@ func TestWarmActivationFailureBacksOffThenRetries(t *testing.T) {
 	// Backoff expiry demotes it to cold in the Run pass; the next warm-up
 	// then succeeds once the underlying fault clears.
 	d.activateErr = nil
+	clk.Advance(time.Minute)
 	m.mu.Lock()
 	m.expireBackoff(m.res["standby"])
 	m.mu.Unlock()

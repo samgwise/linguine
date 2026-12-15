@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jonboulle/clockwork"
+
 	"github.com/samgw/linguine/internal/mesh"
 	"github.com/samgw/linguine/internal/protocol"
 	"github.com/samgw/linguine/internal/store"
@@ -19,7 +21,8 @@ func newTestRegistry(t *testing.T, staleAfter time.Duration) *nodeRegistry {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
-	return newNodeRegistry(staleAfter, s.DB())
+	// Fake clock: staleness windows are walked with Advance, not sleeps.
+	return newNodeRegistryWithClock(clockwork.NewFakeClock(), staleAfter, s.DB())
 }
 
 // insertEnrollmentToken inserts a node_enrollment_tokens row so the
@@ -36,7 +39,7 @@ func insertEnrollmentToken(t *testing.T, db *sql.DB, id, nodeName string) {
 
 func TestSelectLeastConnectionsPicksFewest(t *testing.T) {
 	r := newTestRegistry(t, time.Minute)
-	now := time.Now()
+	now := r.clk.Now()
 	r.upsert(&nodeEntry{id: "a", pipe: 1, activeRequests: 3, lastSeen: now})
 	r.upsert(&nodeEntry{id: "b", pipe: 2, activeRequests: 1, lastSeen: now})
 	r.upsert(&nodeEntry{id: "c", pipe: 3, activeRequests: 2, lastSeen: now})
@@ -52,7 +55,7 @@ func TestSelectLeastConnectionsPicksFewest(t *testing.T) {
 
 func TestSelectLeastConnectionsTieBreaksByInsertionOrder(t *testing.T) {
 	r := newTestRegistry(t, time.Minute)
-	now := time.Now()
+	now := r.clk.Now()
 	// All nodes tie on active_requests; the first-inserted must win.
 	r.upsert(&nodeEntry{id: "first", pipe: 1, activeRequests: 5, lastSeen: now})
 	r.upsert(&nodeEntry{id: "second", pipe: 2, activeRequests: 5, lastSeen: now})
@@ -69,7 +72,7 @@ func TestSelectLeastConnectionsTieBreaksByInsertionOrder(t *testing.T) {
 
 func TestSelectLeastConnectionsSkipsStale(t *testing.T) {
 	r := newTestRegistry(t, 100*time.Millisecond)
-	now := time.Now()
+	now := r.clk.Now()
 	r.upsert(&nodeEntry{id: "fresh", pipe: 1, activeRequests: 9, lastSeen: now})
 	r.upsert(&nodeEntry{id: "stale", pipe: 2, activeRequests: 0, lastSeen: now.Add(-time.Hour)})
 
@@ -84,8 +87,8 @@ func TestSelectLeastConnectionsSkipsStale(t *testing.T) {
 
 func TestSelectLeastConnectionsAllStale(t *testing.T) {
 	r := newTestRegistry(t, time.Millisecond)
-	r.upsert(&nodeEntry{id: "a", pipe: 1, lastSeen: time.Now()})
-	time.Sleep(20 * time.Millisecond)
+	r.upsert(&nodeEntry{id: "a", pipe: 1, lastSeen: r.clk.Now()})
+	r.clk.(*clockwork.FakeClock).Advance(time.Minute)
 	if _, ok := r.selectLeastConnections(); ok {
 		t.Error("expected no node when all are stale")
 	}
@@ -103,7 +106,7 @@ func TestUpsertPersistsActiveModel(t *testing.T) {
 			{Name: "llama-3.1-8b-instruct", Provider: "ollama"},
 			{Name: "mistral-7b", Provider: "ollama"},
 		},
-		lastSeen: time.Now(),
+		lastSeen: r.clk.Now(),
 	})
 
 	// The node row must reflect active_model and online status.
@@ -151,7 +154,7 @@ func TestUpsertSyncsCatalogOnChange(t *testing.T) {
 		tokenID:  "tok-c",
 		pipe:     9,
 		catalog:  []protocol.CatalogEntry{{Name: "m1", Provider: "ollama"}, {Name: "m2", Provider: "ollama"}},
-		lastSeen: time.Now(),
+		lastSeen: r.clk.Now(),
 	})
 	// A different pipe for the same id is an edge case we don't exercise here;
 	// the point is the catalog didn't change, so no rewrite is expected.
@@ -162,7 +165,7 @@ func TestUpsertSyncsCatalogOnChange(t *testing.T) {
 		tokenID:  "tok-c",
 		pipe:     9,
 		catalog:  []protocol.CatalogEntry{{Name: "m1", Provider: "ollama"}, {Name: "m2", Provider: "ollama"}, {Name: "m3", Provider: "whisper"}},
-		lastSeen: time.Now(),
+		lastSeen: r.clk.Now(),
 	})
 	if got := countModels(); got != 3 {
 		t.Errorf("catalog rows after change: got %d want 3", got)
@@ -182,7 +185,7 @@ func TestUpsertSyncsCatalogOnChange(t *testing.T) {
 
 func TestSnapshotReturnsAllNodes(t *testing.T) {
 	r := newTestRegistry(t, time.Minute)
-	now := time.Now()
+	now := r.clk.Now()
 	r.upsert(&nodeEntry{id: "a", pipe: 1, activeRequests: 1, lastSeen: now})
 	r.upsert(&nodeEntry{id: "b", pipe: 2, activeRequests: 2, lastSeen: now})
 	got := r.snapshot()

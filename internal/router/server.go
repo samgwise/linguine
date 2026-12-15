@@ -17,6 +17,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/jonboulle/clockwork"
+
 	"github.com/gofiber/fiber/v3"
 	"github.com/gofiber/fiber/v3/middleware/cors"
 	"github.com/google/uuid"
@@ -63,6 +65,9 @@ type Deps struct {
 	// CORSAllowedOrigins lists the browser origins allowed to call /v1
 	// cross-origin; empty allows all origins ("*"). See config.HTTPConfig.
 	CORSAllowedOrigins []string
+	// Clock drives the node registry's staleness and claim expiry. Tests
+	// inject a clockwork.FakeClock and advance it; nil uses the real clock.
+	Clock clockwork.Clock
 }
 
 // Server is the central control plane: a Fiber OpenAI-compatible ingress
@@ -104,6 +109,10 @@ func New(deps Deps) *Server {
 	if stale == 0 {
 		stale = nodeStaleAfter
 	}
+	clk := deps.Clock
+	if clk == nil {
+		clk = clockwork.NewRealClock()
+	}
 	idle := deps.StreamIdleTimeout
 	if idle == 0 {
 		idle = defaultStreamIdleTimeout
@@ -122,7 +131,7 @@ func New(deps Deps) *Server {
 		db:                deps.DB,
 		aliases:           deps.Aliases,
 		corsOrigins:       deps.CORSAllowedOrigins,
-		nodes:             newNodeRegistry(stale, deps.DB),
+		nodes:             newNodeRegistryWithClock(clk, stale, deps.DB),
 		app:               app,
 		httpListen:        deps.HTTPListen,
 		tls:               deps.TLS,
@@ -183,7 +192,7 @@ func (s *Server) handleModels(c fiber.Ctx) error {
 	}
 	data := make([]modelEntry, 0)
 	seen := make(map[string]bool)
-	now := time.Now()
+	now := s.nodes.clk.Now()
 	for _, e := range s.nodes.snapshot() {
 		if now.Sub(e.lastSeen) > s.nodes.staleAfter {
 			continue
@@ -479,7 +488,7 @@ func (s *Server) handleHeartbeat(pipe mesh.PipeID, env *protocol.Envelope) {
 		activeConversations: hb.ActiveConversations,
 		cachedTokens:        hb.CachedTokens,
 		pinnedSessions:      hb.PinnedSessions,
-		lastSeen:            time.Now(),
+		lastSeen:            s.nodes.clk.Now(),
 	})
 	s.sendAck(pipe, &protocol.HeartbeatAck{OK: true, NodeID: enr.NodeName})
 }
