@@ -134,15 +134,7 @@ func TestAdminUserCreatedKeyCanLogIn(t *testing.T) {
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("login with minted key: got %d, want %d", resp.StatusCode, http.StatusSeeOther)
 	}
-	var session *http.Cookie
-	for _, c := range resp.Cookies() {
-		if c.Name == cookieName {
-			session = c
-		}
-	}
-	if session == nil {
-		t.Fatal("session cookie not set for the minted key")
-	}
+	session := sessionCookie(t, resp)
 	if _, ok := srv.verifySessionCookie(session.Value); !ok {
 		t.Error("session issued for the minted key failed verification")
 	}
@@ -189,16 +181,8 @@ func TestAdminUserRevokeKillsSession(t *testing.T) {
 	if err != nil {
 		t.Fatalf("login: %v", err)
 	}
-	var userSession *http.Cookie
-	for _, c := range loginResp.Cookies() {
-		if c.Name == cookieName {
-			userSession = c
-		}
-	}
+	userSession := sessionCookie(t, loginResp)
 	loginResp.Body.Close()
-	if userSession == nil {
-		t.Fatal("user session cookie not set")
-	}
 	before := httptest.NewRequest("GET", "/admin", nil)
 	before.Header.Set("Cookie", cookieName+"="+userSession.Value)
 	respBefore, err := srv.App().Test(before)

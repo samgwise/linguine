@@ -95,6 +95,22 @@ func TestLoginRejectsNonAdminKey(t *testing.T) {
 	}
 }
 
+// sessionCookie extracts the dashboard session cookie from a login
+// response, failing the test when it is missing. One extraction point keeps
+// the nil-check here, so dereferences at the call sites cannot be read as
+// possible-nil by staticcheck's flow analysis (SA5011 misfired on the
+// scattered loop-then-check idiom under CI's build).
+func sessionCookie(t *testing.T, resp *http.Response) *http.Cookie {
+	t.Helper()
+	for _, c := range resp.Cookies() {
+		if c.Name == cookieName {
+			return c
+		}
+	}
+	t.Fatalf("session cookie %q not set", cookieName)
+	return nil
+}
+
 func TestLoginAcceptsAdminKeyAndSetsCookie(t *testing.T) {
 	srv, db, _ := newTestServer(t)
 	keys := auth.NewAPIKeyRepo(db)
@@ -112,15 +128,7 @@ func TestLoginAcceptsAdminKeyAndSetsCookie(t *testing.T) {
 	if resp.StatusCode != http.StatusSeeOther {
 		t.Errorf("status: got %d, want %d", resp.StatusCode, http.StatusSeeOther)
 	}
-	var cookie *http.Cookie
-	for _, c := range resp.Cookies() {
-		if c.Name == cookieName {
-			cookie = c
-		}
-	}
-	if cookie == nil {
-		t.Fatal("session cookie not set")
-	}
+	cookie := sessionCookie(t, resp)
 	if !cookie.HttpOnly {
 		t.Error("session cookie must be HttpOnly")
 	}
