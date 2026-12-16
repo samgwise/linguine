@@ -64,9 +64,10 @@ const (
 )
 
 // nodeRegistry tracks online workers by node id and NNG pipe, plus a
-// side-table of unauthenticated connection attempts (claims). Selection is
-// least-connections (smallest active_requests, tie-break by insertion order)
-// — the direct stepping stone to the cost-aware scorer in Phase 1b.
+// side-table of unauthenticated connection attempts (claims). Model-targeted
+// selection is the §3 cost-aware scorer (minimum estimated cost: queue wait
+// plus swap penalty, tie-break by insertion order); untargeted requests fall
+// back to plain least-connections.
 type nodeRegistry struct {
 	mu         sync.Mutex
 	byID       map[string]*nodeEntry
@@ -75,6 +76,9 @@ type nodeRegistry struct {
 	claims     map[string]*claimEntry
 	staleAfter time.Duration
 	db         *sql.DB
+	// durations is the per-model request-duration memory feeding the
+	// scorer's WaitTime term (successful completions, EMA-smoothed).
+	durations *modelDurations
 	// clk drives every staleness and expiry comparison: heartbeat freshness,
 	// claim expiry, the offline sweeper, and model listing. Tests inject a
 	// clockwork.FakeClock and advance it, so staleness transitions are
@@ -84,14 +88,17 @@ type nodeRegistry struct {
 
 // newNodeRegistryWithClock builds the registry on the given clock — the real
 // clock in production, a clockwork.FakeClock in tests (advanced to walk
-// staleness windows deterministically).
-func newNodeRegistryWithClock(clk clockwork.Clock, staleAfter time.Duration, db *sql.DB) *nodeRegistry {
+// staleness windows deterministically). defaultRequestDur is the assumed
+// per-request service time for models with no measured history (0 applies
+// the package default).
+func newNodeRegistryWithClock(clk clockwork.Clock, staleAfter time.Duration, db *sql.DB, defaultRequestDur time.Duration) *nodeRegistry {
 	return &nodeRegistry{
 		byID:       make(map[string]*nodeEntry),
 		byPipe:     make(map[mesh.PipeID]*nodeEntry),
 		claims:     make(map[string]*claimEntry),
 		staleAfter: staleAfter,
 		db:         db,
+		durations:  newModelDurations(float64(defaultRequestDur.Milliseconds())),
 		clk:        clk,
 	}
 }
@@ -332,8 +339,8 @@ func (r *nodeRegistry) staleIDs() []string {
 
 // selectLeastConnections returns the non-stale node with the smallest
 // active_requests, tie-broken by insertion order. Returns false if no node is
-// online. This is the direct stepping stone to the §3 cost-aware scorer
-// (which generalises "fewest active" to "shortest wait").
+// online. Serves untargeted requests; model-targeted dispatch uses the
+// cost-aware scorer.
 func (r *nodeRegistry) selectLeastConnections() (*nodeEntry, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -358,32 +365,17 @@ func resourceStateActivatable(state string) bool {
 	return state == "cold" || state == "starting"
 }
 
-// nodeActivatableForModel reports whether the node claims the model via a
-// managed resource that can be activated on demand.
-func nodeActivatableForModel(resources []protocol.ResourceEntry, model string) bool {
-	for _, r := range resources {
-		if !resourceStateActivatable(r.State) {
-			continue
-		}
-		for _, m := range r.Models {
-			if m == model {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// selectNodeForModel returns the node to serve the requested model, using
-// two tiers: nodes whose hot catalog claims the model win outright (the
-// model is resident, zero activation cost); otherwise nodes claiming the
-// model via a demand-activatable resource are considered, so a request can
-// trigger local activation. Within a tier, fewest active requests wins,
-// tie-broken by insertion order — dispatches towards a starting resource
-// count as active, so concurrent requests for one cold resource share its
-// activation rather than stacking elsewhere. An empty model means the
-// request is untargeted and falls back to plain least-connections selection.
-// Returns false when no online node claims the model in either tier.
+// selectNodeForModel returns the node to serve the requested model using
+// the §3 cost-aware scorer: every online node that can serve the model —
+// resident in its hot catalog, or claimed by a demand-activatable resource —
+// is priced as queue wait (active requests × the model's average request
+// duration) plus swap penalty (the activation cost of the cheapest claiming
+// resource; zero when resident), and the cheapest wins, tie-broken by
+// insertion order. The throttling-avoidance rule falls out of the arithmetic:
+// a busy hot node loses to an idle cold node once its queue wait exceeds the
+// cold start. An empty model means the request is untargeted and falls back
+// to plain least-connections selection. Returns false when no online node
+// can serve the model.
 func (r *nodeRegistry) selectNodeForModel(model string) (*nodeEntry, bool) {
 	if model == "" {
 		return r.selectLeastConnections()
@@ -391,61 +383,23 @@ func (r *nodeRegistry) selectNodeForModel(model string) (*nodeEntry, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	now := r.clk.Now()
+	meanMs := r.durations.meanMs(model)
 	var best *nodeEntry
+	var bestCost float64
 	for _, id := range r.order {
 		e := r.byID[id]
 		if now.Sub(e.lastSeen) > r.staleAfter {
 			continue
 		}
-		if !nodeServes(e.catalog, model) {
+		cost, ok := nodeCostMs(e, model, meanMs)
+		if !ok {
 			continue
 		}
-		if best == nil || e.activeRequests < best.activeRequests {
-			best = e
-		}
-	}
-	if best != nil {
-		return best, true
-	}
-	// Cold tier: demand-activatable capacity. Nodes already starting the
-	// resource are preferred over cold ones — joining an in-flight activation
-	// is cheaper than starting a second one elsewhere. Failed and blocked
-	// resources are excluded entirely: their nodes advertise the model but
-	// cannot serve it until the worker recovers the resource.
-	for _, wantState := range []string{"starting", "cold"} {
-		for _, id := range r.order {
-			e := r.byID[id]
-			if now.Sub(e.lastSeen) > r.staleAfter {
-				continue
-			}
-			if !nodeActivatableForModel(e.resources, model) || !nodeResourceInState(e.resources, model, wantState) {
-				continue
-			}
-			if best == nil || e.activeRequests < best.activeRequests {
-				best = e
-			}
-		}
-		if best != nil {
-			return best, true
+		if best == nil || cost < bestCost {
+			best, bestCost = e, cost
 		}
 	}
 	return best, best != nil
-}
-
-// nodeResourceInState reports whether the node claims the model via a
-// resource currently in the given state.
-func nodeResourceInState(resources []protocol.ResourceEntry, model, state string) bool {
-	for _, r := range resources {
-		if r.State != state {
-			continue
-		}
-		for _, m := range r.Models {
-			if m == model {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // nodeServes reports whether the node's advertised catalog claims the model.

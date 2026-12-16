@@ -61,6 +61,9 @@ type ResourceEntry struct {
 	// — the node's own estimate of its cold-start (swap) cost, for the
 	// scheduler's cost term.
 	AvgActivationMs int64 `json:"avg_activation_ms,omitempty"`
+	// SwapPenaltyOverrideMs is the operator-configured swap cost for the
+	// scheduler to prefer over the measured average when set (0 = unset).
+	SwapPenaltyOverrideMs int64 `json:"swap_penalty_override_ms,omitempty"`
 }
 
 // Heartbeat is the control payload a worker sends to the router to announce

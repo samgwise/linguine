@@ -84,12 +84,13 @@ type AuditConfig struct {
 
 // RouterConfig is the central router's configuration.
 type RouterConfig struct {
-	HTTP   HTTPConfig   `toml:"http"`
-	DB     DBConfig     `toml:"db"`
-	Signer SignerConfig `toml:"signer"`
-	NNG    NNGConfig    `toml:"nng"`
-	Admin  AdminConfig  `toml:"admin"`
-	Audit  AuditConfig  `toml:"audit"`
+	HTTP       HTTPConfig       `toml:"http"`
+	DB         DBConfig         `toml:"db"`
+	Signer     SignerConfig     `toml:"signer"`
+	NNG        NNGConfig        `toml:"nng"`
+	Admin      AdminConfig      `toml:"admin"`
+	Audit      AuditConfig      `toml:"audit"`
+	Scheduling SchedulingConfig `toml:"scheduling"`
 }
 
 func defaultRouterConfig() *RouterConfig {
@@ -121,6 +122,9 @@ func defaultRouterConfig() *RouterConfig {
 			RetentionDays: 30,
 			PruneInterval: Duration(1 * time.Hour),
 		},
+		Scheduling: SchedulingConfig{
+			DefaultRequestDuration: Duration(30 * time.Second),
+		},
 	}
 }
 
@@ -146,6 +150,9 @@ func (c *RouterConfig) Validate() error {
 	}
 	if c.Audit.PruneInterval < 0 {
 		return errors.New("config: audit.prune_interval must not be negative")
+	}
+	if c.Scheduling.DefaultRequestDuration < 0 {
+		return errors.New("config: scheduling.default_request_duration must not be negative")
 	}
 	if c.HTTP.TLS.Enabled {
 		if c.HTTP.TLS.CertFile == "" || c.HTTP.TLS.KeyFile == "" {
@@ -201,6 +208,7 @@ func applyRouterEnv(c *RouterConfig) {
 	envBool("LINGUINE_ROUTER_ADMIN_TRUST_PROXY", &c.Admin.TrustProxy)
 	envInt("LINGUINE_ROUTER_AUDIT_RETENTION_DAYS", &c.Audit.RetentionDays)
 	envDuration("LINGUINE_ROUTER_AUDIT_PRUNE_INTERVAL", &c.Audit.PruneInterval)
+	envDuration("LINGUINE_ROUTER_SCHEDULING_DEFAULT_REQUEST_DURATION", &c.Scheduling.DefaultRequestDuration)
 }
 
 // WorkerRouterConfig is the worker's view of the central router.
@@ -342,6 +350,11 @@ type WorkerResourceConfig struct {
 	// activation that conflicts with it preempts it (it re-warms on the
 	// next idle pass). A no-op for unmanaged resources (always ready).
 	Warm bool `toml:"warm"`
+	// SwapPenaltyOverride is the operator's fixed estimate of this
+	// resource's cold-start cost for the router's cost-aware scheduler.
+	// When set it beats the activation average the worker measures; leave
+	// it unset to let the scheduler learn the cost from real activations.
+	SwapPenaltyOverride Duration `toml:"swap_penalty_override"`
 	// Declared hardware requirements. Advisory in the first implementation:
 	// advertised in heartbeats for scheduling, not enforced against the host.
 	VRAMMB uint64 `toml:"vram_mb"`
@@ -351,6 +364,16 @@ type WorkerResourceConfig struct {
 	// gated by the resource's lifecycle state: a cold resource's engines are
 	// not dialled and their models are not advertised as hot.
 	Engines []WorkerEngineConfig `toml:"engines"`
+}
+
+// SchedulingConfig tunes the router's cost-aware request scheduling.
+type SchedulingConfig struct {
+	// DefaultRequestDuration is the per-request service time the scheduler
+	// assumes for a model with no measured history (fresh boot, first
+	// request). The conservative default keeps unknown models looking
+	// expensive, so routing starts close to the resident-first behaviour
+	// and relaxes onto the measured averages as the audit accumulates.
+	DefaultRequestDuration Duration `toml:"default_request_duration"`
 }
 
 // WorkerConfig is the worker daemon's configuration.
@@ -440,6 +463,9 @@ func (c *WorkerConfig) EffectiveResources() ([]WorkerResourceConfig, error) {
 			}
 		default:
 			return nil, fmt.Errorf("config: resource %q: unknown driver %q (want %q or %q)", r.Name, r.Driver, ResourceDriverUnmanaged, ResourceDriverExec)
+		}
+		if r.SwapPenaltyOverride < 0 {
+			return nil, fmt.Errorf("config: resource %q: swap_penalty_override must not be negative", r.Name)
 		}
 		if len(r.Engines) == 0 {
 			return nil, fmt.Errorf("config: resource %q needs at least one [[resources.engines]] entry", r.Name)

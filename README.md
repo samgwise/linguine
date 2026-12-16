@@ -167,6 +167,12 @@ listen = "ws://127.0.0.1:9000/mesh"   # loopback; front /mesh with a TLS reverse
 listen = "127.0.0.1:8444"            # localhost-only; reverse proxy fronts this
 session_secret_path = "linguine-admin.key"
 trust_proxy = false                  # true when behind a local reverse proxy
+
+[scheduling]
+default_request_duration = "30s"     # assumed per-request service time for
+                                     # models with no measured history; the
+                                     # measured averages take over as requests
+                                     # complete
 ```
 
 When the dashboard sits behind a reverse proxy, set `admin.trust_proxy = true`
@@ -352,6 +358,8 @@ backoff_initial = "10s"                              # failure backoff, exponent
 backoff_max = "5m"
 conflicts_with = ["big-moe"]                         # must not run at the same time as big-moe
 # exclusive = true                                   # conflict with every other resource on this worker
+# swap_penalty_override = "45s"                      # operator-fixed cold-start cost for the scheduler;
+                                                     # omit to let the worker's measured average decide
 vram_mb = 8192                                       # declared hardware (advisory, shown to the scheduler)
 gpus = [1]
 
@@ -607,9 +615,16 @@ linguine vendors a patched ws transport that honours them.)
 ## Operating multiple workers
 
 Repeat steps 3 and 5 for each GPU machine with a unique `node_id` and its
-own enrollment token. The router's least-connections selection routes each
-request to the node with the fewest in-flight jobs, so adding workers scales
-throughput without config changes on the router.
+own enrollment token. Selection is cost-aware: the router prices every node
+that can serve the requested model as expected queue wait (active requests
+times the model's measured average request duration) plus a swap penalty
+(the cold-start cost of activating it there — zero where it is already
+resident), and dispatches to the cheapest. A busy hot node therefore loses
+to an idle cold node once its queue wait exceeds the cold start, so adding
+workers scales throughput without config changes on the router. Swap
+costs are learned from real activations (the worker reports its average
+activation time); set `swap_penalty_override` on a `[[resources]]` entry to
+pin one manually. Untargeted requests fall back to least-connections.
 
 To retire a worker, stop the daemon and revoke its enrollment token:
 
@@ -647,12 +662,12 @@ available on the dashboard's worker-keys page.
 ## What's next
 
 - **Done — managed inference resources** (see the section above): on-demand
-  services with worker-side lifecycles, cold routing and eviction. The
-  two-tier cold routing in `selectNodeForModel` is the seam where the full
-  cost-aware scorer plugs in.
-- **Phase 1b** (not yet built): the full cost-aware hot/cold scoring across
-  the fleet (`WaitTime + SwapPenalty + VRAMPenalty − CacheAffinity`),
-  replacing the current hot-tier-first, fewest-connections tie-breaks.
+  services with worker-side lifecycles, cold routing and eviction.
+- **Done — cost-aware scheduling**: the router picks the node with the
+  minimum estimated cost (queue wait from measured per-model request
+  durations + the cold-start swap penalty), so a busy hot node hands off to
+  an idle cold node once its queue is priced past the swap. Queue-depth
+  telemetry, VRAM penalty and decision observability land next.
 - **Phase 2**: capability-based routing, session affinity/KV-cache,
   failure frames, Prometheus/OpenTelemetry observability.
 - **Phase 3**: multi-tenant quotas, multi-GPU topology, self-tuning

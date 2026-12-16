@@ -63,6 +63,13 @@ type Config struct {
 	// and a demand activation that conflicts with it preempts it. A no-op
 	// for unmanaged resources (they are always ready).
 	Warm bool
+	// SwapPenaltyOverride is the operator's fixed estimate of this
+	// resource's cold-start (swap) cost, for the scheduler's cost term.
+	// When set it beats the measured activation average — an operator who
+	// knows the workload (e.g. a model whose first activation is always
+	// slow) can pin the cost the router plans around. Zero uses the
+	// measurement.
+	SwapPenaltyOverride time.Duration
 }
 
 // Entry is a snapshot of one resource's lifecycle state for heartbeat and
@@ -82,6 +89,9 @@ type Entry struct {
 	// activation durations — the scheduler's estimate of this resource's
 	// cold-start (swap) cost. Zero until the first activation completes.
 	AvgActivationMs int64
+	// SwapPenaltyOverrideMs mirrors the configured operator override (0 =
+	// unset); carried to the scheduler alongside the measured average.
+	SwapPenaltyOverrideMs int64
 }
 
 // managed is the Manager's record for one registered resource.
@@ -244,17 +254,18 @@ func (m *Manager) Snapshot() []Entry {
 		r := m.res[name]
 		models := slices.Clone(r.cfg.Models)
 		out = append(out, Entry{
-			Name:             name,
-			State:            r.state,
-			Models:           models,
-			Detail:           r.detail,
-			Warm:             r.cfg.Warm,
-			Activations:      r.activations,
-			Evictions:        r.evictions,
-			Preemptions:      r.preemptions,
-			Failures:         r.failedActivations,
-			LastActivationMs: r.lastActivationMs,
-			AvgActivationMs:  int64(math.Round(r.avgActivationMs)),
+			Name:                  name,
+			State:                 r.state,
+			Models:                models,
+			Detail:                r.detail,
+			Warm:                  r.cfg.Warm,
+			Activations:           r.activations,
+			Evictions:             r.evictions,
+			Preemptions:           r.preemptions,
+			Failures:              r.failedActivations,
+			LastActivationMs:      r.lastActivationMs,
+			AvgActivationMs:       int64(math.Round(r.avgActivationMs)),
+			SwapPenaltyOverrideMs: r.cfg.SwapPenaltyOverride.Milliseconds(),
 		})
 	}
 	return out

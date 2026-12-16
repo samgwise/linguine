@@ -357,6 +357,32 @@ func TestE2ESystemOneRouting(t *testing.T) {
 	}
 }
 
+// waitForNodes polls until all named nodes have registered with the
+// router. Heartbeats land in arbitrary order on a loaded machine, so a test
+// asserting first-inserted selection must not let whichever node happened
+// to register first serve its opening request.
+func waitForNodes(t *testing.T, h *testHarness, ids ...string) {
+	t.Helper()
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		got := 0
+		for _, n := range h.server.NodesSnapshot() {
+			if want[n.ID] {
+				got++
+			}
+		}
+		if got == len(want) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("nodes never all registered: want %v", ids)
+}
+
 func postStream(t *testing.T, h *testHarness, url string) (string, int) {
 	t.Helper()
 	resp := waitForWorker(t, h, url, `{"stream":true}`)
@@ -375,11 +401,6 @@ func TestE2ERetarget(t *testing.T) {
 	const stale = 400 * time.Millisecond
 	h := setup(t, stale)
 
-	stubA := markerStreamStub(t, "A")
-	stubB := markerStreamStub(t, "B")
-	dA := h.startMarkerDaemon(t, "node-a", stubA.URL)
-	h.startMarkerDaemon(t, "node-b", stubB.URL)
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ln, err := h.server.Start(ctx)
@@ -387,10 +408,19 @@ func TestE2ERetarget(t *testing.T) {
 		t.Fatalf("start: %v", err)
 	}
 	defer h.server.Shutdown()
-
 	url := "http://" + ln.Addr().String() + "/v1/chat/completions"
 
-	// Both workers registered; the first-inserted (node-a) is selected.
+	// Register node-a, and only once it is registered start node-b: the
+	// request-1 assertion below (first-inserted wins the least-connections
+	// tie) is only deterministic when the insertion order is, and heartbeat
+	// processing races otherwise.
+	stubA := markerStreamStub(t, "A")
+	dA := h.startMarkerDaemon(t, "node-a", stubA.URL)
+	waitForNodes(t, h, "node-a")
+	stubB := markerStreamStub(t, "B")
+	h.startMarkerDaemon(t, "node-b", stubB.URL)
+	waitForNodes(t, h, "node-a", "node-b")
+
 	body, status := postStream(t, h, url)
 	if status != http.StatusOK {
 		t.Fatalf("request 1 status: got %d, want %d", status, http.StatusOK)

@@ -65,6 +65,10 @@ type Deps struct {
 	// CORSAllowedOrigins lists the browser origins allowed to call /v1
 	// cross-origin; empty allows all origins ("*"). See config.HTTPConfig.
 	CORSAllowedOrigins []string
+	// DefaultRequestDuration is the assumed per-request service time for a
+	// model with no measured history, feeding the cost-aware scorer's
+	// WaitTime term. 0 uses the default (defaultMeanRequestDuration).
+	DefaultRequestDuration time.Duration
 	// Clock drives the node registry's staleness and claim expiry. Tests
 	// inject a clockwork.FakeClock and advance it; nil uses the real clock.
 	Clock clockwork.Clock
@@ -121,6 +125,10 @@ func New(deps Deps) *Server {
 	if bodyLimit == 0 {
 		bodyLimit = defaultBodyLimit
 	}
+	meanRequest := deps.DefaultRequestDuration
+	if meanRequest == 0 {
+		meanRequest = defaultMeanRequestDuration
+	}
 	app := fiber.New(fiber.Config{BodyLimit: bodyLimit})
 	s := &Server{
 		nng:               deps.NNG,
@@ -131,7 +139,7 @@ func New(deps Deps) *Server {
 		db:                deps.DB,
 		aliases:           deps.Aliases,
 		corsOrigins:       deps.CORSAllowedOrigins,
-		nodes:             newNodeRegistryWithClock(clk, stale, deps.DB),
+		nodes:             newNodeRegistryWithClock(clk, stale, deps.DB, meanRequest),
 		app:               app,
 		httpListen:        deps.HTTPListen,
 		tls:               deps.TLS,
@@ -741,14 +749,20 @@ type auditContext struct {
 
 // recordAudit writes the request's audit row. errorMessage is empty for
 // successful requests and otherwise the exact reason the client received,
-// so the dashboard's audit row always explains its own status.
+// so the dashboard's audit row always explains its own status. Successful
+// completions also feed the scorer's per-model duration average — the
+// WaitTime term's service-time estimate.
 func (s *Server) recordAudit(ac auditContext, status int, errorMessage string) {
-	if s.audit == nil {
-		return
-	}
 	served := ac.modelServed
 	if served == "" {
 		served = ac.modelReq
+	}
+	durationMs := int(time.Since(ac.start).Milliseconds())
+	if served != "" && status >= 200 && status < 300 {
+		s.nodes.durations.observe(served, durationMs)
+	}
+	if s.audit == nil {
+		return
 	}
 	s.audit.Record(audit.Entry{
 		APIKeyID:         ac.apiKeyID,
@@ -760,7 +774,7 @@ func (s *Server) recordAudit(ac auditContext, status int, errorMessage string) {
 		PromptTokens:     ac.promptTokens,
 		CompletionTokens: ac.completionTokens,
 		TTFTMs:           ac.ttftMs,
-		TotalDurationMs:  int(time.Since(ac.start).Milliseconds()),
+		TotalDurationMs:  durationMs,
 		WasStreamed:      ac.streamed,
 		StatusCode:       status,
 	})

@@ -22,7 +22,8 @@ func newTestRegistry(t *testing.T, staleAfter time.Duration) *nodeRegistry {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	// Fake clock: staleness windows are walked with Advance, not sleeps.
-	return newNodeRegistryWithClock(clockwork.NewFakeClock(), staleAfter, s.DB())
+	// The scorer's cost defaults apply (0 = package default duration).
+	return newNodeRegistryWithClock(clockwork.NewFakeClock(), staleAfter, s.DB(), 0)
 }
 
 // insertEnrollmentToken inserts a node_enrollment_tokens row so the

@@ -156,6 +156,42 @@ serves = ["m"]
 	}
 }
 
+func TestRouterSchedulingConfig(t *testing.T) {
+	// Default: a conservative assumed request duration for unmeasured models.
+	cfg, err := LoadRouter("")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if cfg.Scheduling.DefaultRequestDuration != Duration(30*time.Second) {
+		t.Errorf("default_request_duration default: got %v want 30s", cfg.Scheduling.DefaultRequestDuration)
+	}
+	// TOML overrides, and the env beats TOML.
+	path := writeTOML(t, "router.toml", `scheduling.default_request_duration = "10s"`)
+	cfg, err = LoadRouter(path)
+	if err != nil {
+		t.Fatalf("load toml: %v", err)
+	}
+	if cfg.Scheduling.DefaultRequestDuration != Duration(10*time.Second) {
+		t.Errorf("toml default_request_duration: got %v want 10s", cfg.Scheduling.DefaultRequestDuration)
+	}
+	t.Setenv("LINGUINE_ROUTER_SCHEDULING_DEFAULT_REQUEST_DURATION", "5s")
+	cfg, err = LoadRouter(path)
+	if err != nil {
+		t.Fatalf("load env: %v", err)
+	}
+	if cfg.Scheduling.DefaultRequestDuration != Duration(5*time.Second) {
+		t.Errorf("env default_request_duration should win: got %v", cfg.Scheduling.DefaultRequestDuration)
+	}
+}
+
+func TestRouterSchedulingRejectsNegativeDuration(t *testing.T) {
+	// A negative assumption is a misconfiguration, not a fast lane.
+	neg := writeTOML(t, "router.toml", `scheduling.default_request_duration = "-1s"`)
+	if _, err := LoadRouter(neg); err == nil {
+		t.Error("expected validation error for a negative default_request_duration")
+	}
+}
+
 func TestRouterAuditDefaults(t *testing.T) {
 	cfg, err := LoadRouter("")
 	if err != nil {
@@ -453,6 +489,9 @@ func TestWorkerEffectiveResourcesRejectsInvalidSetups(t *testing.T) {
 		"duplicate resource names": func(c *WorkerConfig) {
 			c.Resources = append(c.Resources, c.Resources[0])
 		},
+		"negative swap penalty override": func(c *WorkerConfig) {
+			c.Resources[0].SwapPenaltyOverride = Duration(-time.Second)
+		},
 	}
 	for name, mutate := range cases {
 		cfg := resourceOnlyConfig()
@@ -498,6 +537,7 @@ idle_evict_after = "30m"
 min_residency = "5m"
 conflicts_with = ["big-moe"]
 exclusive = false
+swap_penalty_override = "45s"
 vram_mb = 8192
 gpus = [1]
 
@@ -536,6 +576,9 @@ url = "http://127.0.0.1:8082/v1/chat/completions"
 	}
 	if !slices.Equal(whisper.ConflictsWith, []string{"big-moe"}) {
 		t.Errorf("conflicts_with: got %v", whisper.ConflictsWith)
+	}
+	if whisper.SwapPenaltyOverride.D() != 45*time.Second {
+		t.Errorf("swap_penalty_override: got %v want 45s", whisper.SwapPenaltyOverride)
 	}
 	if whisper.VRAMMB != 8192 || !slices.Equal(whisper.GPUs, []int{1}) {
 		t.Errorf("hardware: vram=%d gpus=%v", whisper.VRAMMB, whisper.GPUs)

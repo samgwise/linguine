@@ -30,7 +30,14 @@ func blockingEngineStub(t *testing.T, marker string, release <-chan struct{}) *h
 		if flusher != nil {
 			flusher.Flush()
 		}
-		<-release // hold the stream open until released
+		// Hold the stream open until released — but honour a dead client
+		// connection too, so a failed test's cleanup (httptest.Server.Close
+		// waits for outstanding handlers) cannot hang the run.
+		select {
+		case <-release:
+		case <-r.Context().Done():
+			return
+		}
 		io.WriteString(w, "data: [DONE]\n\n")
 		if flusher != nil {
 			flusher.Flush()
@@ -48,13 +55,6 @@ func TestPhase1aIntegration(t *testing.T) {
 	const stale = time.Hour // keep both nodes non-stale throughout
 	h := setup(t, stale)
 
-	releaseA := make(chan struct{})
-	var once sync.Once
-	stubA := blockingEngineStub(t, "A", releaseA)
-	stubB := markerStreamStub(t, "B")
-	dA := h.startMarkerDaemon(t, "node-a", stubA.URL)
-	h.startMarkerDaemon(t, "node-b", stubB.URL)
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ln, err := h.server.Start(ctx)
@@ -64,37 +64,19 @@ func TestPhase1aIntegration(t *testing.T) {
 	defer h.server.Shutdown()
 	url := "http://" + ln.Addr().String() + "/v1/chat/completions"
 
-	// waitForNodes polls the router's node snapshot until all the given node
-	// ids are present, or fails the test after a deadline. The daemons dial
-	// and heartbeat asynchronously; sending request 1 before they register
-	// yields a 503, so node-a never receives a job and activeRequests never
-	// reaches 1.
-	waitForNodes := func(ids ...string) {
-		t.Helper()
-		want := map[string]bool{}
-		for _, id := range ids {
-			want[id] = true
-		}
-		deadline := time.Now().Add(5 * time.Second)
-		for time.Now().Before(deadline) {
-			have := map[string]bool{}
-			for _, n := range h.server.NodesSnapshot() {
-				have[n.ID] = true
-			}
-			ok := true
-			for id := range want {
-				if !have[id] {
-					ok = false
-					break
-				}
-			}
-			if ok {
-				return
-			}
-			time.Sleep(20 * time.Millisecond)
-		}
-		t.Fatalf("nodes never registered: want %v", ids)
-	}
+	// Register node-a, and only once it is registered start node-b: the
+	// request-1 assertion below (first-inserted wins the least-connections
+	// tie) is only deterministic when the insertion order is, and heartbeat
+	// processing races otherwise.
+	releaseA := make(chan struct{})
+	var once sync.Once
+	stubA := blockingEngineStub(t, "A", releaseA)
+	stubB := markerStreamStub(t, "B")
+	dA := h.startMarkerDaemon(t, "node-a", stubA.URL)
+	waitForNodes(t, h, "node-a")
+	h.startMarkerDaemon(t, "node-b", stubB.URL)
+	waitForNodes(t, h, "node-a", "node-b")
+
 	// waitForNodeLoad polls the router's node snapshot until nodeID reports
 	// activeRequests >= want, or fails the test after a deadline.
 	waitForNodeLoad := func(nodeID string, want int) {
@@ -128,11 +110,6 @@ func TestPhase1aIntegration(t *testing.T) {
 		}
 		t.Fatalf("audit count never reached %d", want)
 	}
-
-	// Wait for both workers to register before sending request 1, otherwise
-	// request 1 gets a 503 (no worker available) and node-a never receives
-	// a job.
-	waitForNodes("node-a", "node-b")
 
 	// Request 1 goes to node-a (tie on 0, first-inserted wins) and holds it
 	// open, keeping node-a's activeRequests at 1.

@@ -157,9 +157,10 @@ func TestResourceClaimsFirstResourceWins(t *testing.T) {
 func TestSelectNodeForModelPrefersHotOverCold(t *testing.T) {
 	r := newTestRegistry(t, time.Minute)
 	now := r.clk.Now()
-	// Both nodes claim the model; only node-hot has it resident.
+	// Both nodes claim the model; only node-hot has it resident. With
+	// equal load the resident node wins outright: no queue wait, no swap.
 	r.upsert(&nodeEntry{
-		id: "node-hot", pipe: 1, activeRequests: 5, lastSeen: now,
+		id: "node-hot", pipe: 1, activeRequests: 0, lastSeen: now,
 		catalog:   []protocol.CatalogEntry{{Name: "big-moe", Provider: "moe"}},
 		resources: []protocol.ResourceEntry{{Name: "hot", State: "ready", Models: []string{"big-moe"}}},
 	})
@@ -169,7 +170,45 @@ func TestSelectNodeForModelPrefersHotOverCold(t *testing.T) {
 	})
 	got, ok := r.selectNodeForModel("big-moe")
 	if !ok || got.id != "node-hot" {
-		t.Errorf("selected: got %v/%v want node-hot (hot tier wins regardless of load)", got, ok)
+		t.Errorf("selected: got %v/%v want node-hot (idle resident beats idle cold)", got, ok)
+	}
+	// A lightly-loaded resident node still beats a cold start once the
+	// model's measured service time is cheaper than the swap: three queued
+	// requests x 2 s measured = 6 s of wait, under the cold node's 15 s
+	// default swap estimate.
+	r.durations.observe("big-moe", int((2 * time.Second).Milliseconds()))
+	r.upsert(&nodeEntry{
+		id: "node-hot", pipe: 1, activeRequests: 3, lastSeen: now,
+		catalog:   []protocol.CatalogEntry{{Name: "big-moe", Provider: "moe"}},
+		resources: []protocol.ResourceEntry{{Name: "hot", State: "ready", Models: []string{"big-moe"}}},
+	})
+	got, ok = r.selectNodeForModel("big-moe")
+	if !ok || got.id != "node-hot" {
+		t.Errorf("selected: got %v/%v want node-hot (6 s wait beats the 15 s swap)", got, ok)
+	}
+}
+
+// TestSelectNodeForModelBusyHotLosesToIdleCold is the §3
+// throttling-avoidance rule at the selection level: once the busy node's
+// queue wait is priced past the cold start, the cold node wins.
+func TestSelectNodeForModelBusyHotLosesToIdleCold(t *testing.T) {
+	r := newTestRegistry(t, time.Minute)
+	now := r.clk.Now()
+	r.upsert(&nodeEntry{
+		id: "node-hot", pipe: 1, activeRequests: 5, lastSeen: now,
+		catalog:   []protocol.CatalogEntry{{Name: "big-moe", Provider: "moe"}},
+		resources: []protocol.ResourceEntry{{Name: "hot", State: "ready", Models: []string{"big-moe"}}},
+	})
+	r.upsert(&nodeEntry{
+		id: "node-cold", pipe: 2, activeRequests: 0, lastSeen: now,
+		resources: []protocol.ResourceEntry{{Name: "cold", State: "cold", Models: []string{"big-moe"}}},
+	})
+	// Five queued requests x 10 s measured service = 50 s of wait, well
+	// past the cold node's 15 s default swap estimate.
+	r.durations.observe("big-moe", int((10 * time.Second).Milliseconds()))
+	got, ok := r.selectNodeForModel("big-moe")
+	if !ok || got.id != "node-cold" {
+		t.Errorf("selected: got %v/%v want node-cold (50 s queue wait exceeds the 15 s swap)", got, ok)
 	}
 }
 
@@ -186,17 +225,31 @@ func TestSelectNodeForModelColdFallback(t *testing.T) {
 	if !ok || got.id != "node-cold" {
 		t.Errorf("selected: got %v/%v want node-cold (cold tier)", got, ok)
 	}
-	// A starting resource is also activatable: joining an in-flight
-	// activation beats re-routing elsewhere.
+	// An idle node whose activation is already under way joins that
+	// activation: its expected remaining cost (half the 10 s swap) beats
+	// the other node's full 15 s default swap estimate.
 	r.upsert(&nodeEntry{
-		id: "node-starting", pipe: 2, activeRequests: 3, lastSeen: now,
+		id: "node-starting", pipe: 2, activeRequests: 0, lastSeen: now,
 		resources: []protocol.ResourceEntry{
-			{Name: "whisper", State: "starting", Models: []string{"whisper-large-v3"}},
+			{Name: "whisper", State: "starting", Models: []string{"whisper-large-v3"}, AvgActivationMs: 10000},
 		},
 	})
 	got, ok = r.selectNodeForModel("whisper-large-v3")
 	if !ok || got.id != "node-starting" {
-		t.Errorf("selected: got %v/%v want node-starting (starting joins the activation)", got, ok)
+		t.Errorf("selected: got %v/%v want node-starting (5 s remaining beats the 15 s swap)", got, ok)
+	}
+	// But joining is only cheaper while the queue behind the activation is
+	// short: one queued request x 30 s assumed service time past the
+	// remaining swap, and the fresh cold start (15 s) wins instead.
+	r.upsert(&nodeEntry{
+		id: "node-starting", pipe: 2, activeRequests: 1, lastSeen: now,
+		resources: []protocol.ResourceEntry{
+			{Name: "whisper", State: "starting", Models: []string{"whisper-large-v3"}, AvgActivationMs: 10000},
+		},
+	})
+	got, ok = r.selectNodeForModel("whisper-large-v3")
+	if !ok || got.id != "node-cold" {
+		t.Errorf("selected: got %v/%v want node-cold (35 s to join exceeds the 15 s fresh swap)", got, ok)
 	}
 }
 
@@ -215,6 +268,103 @@ func TestResourceViewCarriesWarmFlag(t *testing.T) {
 	}
 	if views[1].Warm || views[1].Preemptions != 0 {
 		t.Errorf("plain view: got %+v", views[1])
+	}
+}
+
+// TestE2EBusyHotLosesToIdleCold proves the throttling-avoidance rule end
+// to end: with the hot node's queue wait priced past the cold start, the
+// next request cold-starts the idle node instead of stacking on the busy
+// one — the sketch's two-node scenario.
+func TestE2EBusyHotLosesToIdleCold(t *testing.T) {
+	h := setup(t, 0)
+	// The hot node's upstream is deliberately slow: its first request hangs
+	// mid-stream for 10 s, keeping the node busy while a second request is
+	// routed.
+	hotStub := slowStreamStub(t, "node-hot", 10*time.Second)
+	hotDrv := &e2eDriver{}
+	hotDrv.mu.Lock()
+	hotDrv.ready = true // already running: adopted as ready (hot)
+	hotDrv.mu.Unlock()
+	h.startResourceDaemonStub(t, "node-hot", hotDrv, hotStub)
+	// The cold node's upstream is fast; its default swap estimate (15 s)
+	// is what the scorer plans against.
+	coldDrv := &e2eDriver{}
+	h.startResourceDaemon(t, "node-cold", coldDrv)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ln, err := h.server.Start(ctx)
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer h.server.Shutdown()
+	url := "http://" + ln.Addr().String() + "/v1/chat/completions"
+
+	waitForResourceState(t, h, "node-hot", "whisper", "ready")
+	waitForResourceState(t, h, "node-cold", "whisper", "cold")
+
+	// Request 1: the hot node is idle and resident (0 wait, 0 swap), so it
+	// wins and hangs mid-stream.
+	type reqResult struct {
+		status int
+		body   string
+	}
+	first := make(chan reqResult, 1)
+	go func() {
+		req, err := http.NewRequest("POST", url, strings.NewReader(`{"model":"whisper-large-v3-turbo","stream":true}`))
+		if err != nil {
+			first <- reqResult{status: -1}
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+h.key)
+		resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
+		if err != nil {
+			first <- reqResult{status: -1}
+			return
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		first <- reqResult{status: resp.StatusCode, body: string(b)}
+	}()
+
+	// Wait until the router sees node-hot busy (active_requests rides the
+	// heartbeat), so request 2's selection is deterministic.
+	busy := false
+	deadline := time.Now().Add(5 * time.Second)
+	for !busy && time.Now().Before(deadline) {
+		for _, n := range h.server.NodesSnapshot() {
+			if n.ID == "node-hot" && n.ActiveRequests > 0 {
+				busy = true
+			}
+		}
+		if !busy {
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	if !busy {
+		t.Fatal("node-hot never showed an active request")
+	}
+
+	// Request 2: node-hot's wait (1 x 30 s assumed service time) exceeds
+	// node-cold's swap estimate, so the cold node is chosen and activated.
+	resp2 := waitForWorker(t, h, url, `{"model":"whisper-large-v3-turbo","stream":true}`)
+	body2, err := io.ReadAll(resp2.Body)
+	resp2.Body.Close()
+	if err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	if resp2.StatusCode != 200 || !strings.Contains(string(body2), "node-cold") {
+		t.Errorf("second request: got %d %q, want 200 served by node-cold", resp2.StatusCode, body2)
+	}
+	if got := coldDrv.callCount(); got != 1 {
+		t.Errorf("cold activation calls: got %d want 1", got)
+	}
+
+	// The first request completes via the hot node once its slow upstream
+	// finishes.
+	r1 := <-first
+	if r1.status != 200 || !strings.Contains(r1.body, "node-hot") {
+		t.Errorf("first request: got %d %q, want 200 served by node-hot", r1.status, r1.body)
 	}
 }
 
@@ -293,7 +443,13 @@ func (d *e2eDriver) setFail(fail bool) {
 // given fake driver.
 func (h *testHarness) startResourceDaemon(t *testing.T, nodeID string, drv resource.Driver) (*resource.Manager, *e2eDriver) {
 	t.Helper()
-	stub := catalogStreamStub(t, nodeID, nil)
+	return h.startResourceDaemonStub(t, nodeID, drv, catalogStreamStub(t, nodeID, nil))
+}
+
+// startResourceDaemonStub is startResourceDaemon with a caller-provided
+// engine stub (e.g. a deliberately slow upstream).
+func (h *testHarness) startResourceDaemonStub(t *testing.T, nodeID string, drv resource.Driver, stub *httptest.Server) (*resource.Manager, *e2eDriver) {
+	t.Helper()
 	probe := catalog.NewProbe(stub.URL)
 	ctx, cancel := context.WithCancel(context.Background())
 	_ = probe.Refresh(ctx)
