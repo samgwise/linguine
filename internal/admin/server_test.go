@@ -69,10 +69,34 @@ func newTestServer(t *testing.T) (*Server, *sql.DB, string) {
 		Enrollments:   auth.NewEnrollmentRepo(db, auth.NewRandomSigner()),
 		Audit:         auditRepo,
 		Nodes:         nodes,
+		Metrics:       func() string { return "linguine_test_metric 1\n" },
 		Listen:        "127.0.0.1:0",
 		SessionSecret: []byte(testSecret),
 	})
 	return srv, db, ak.ID
+}
+
+// TestMetricsScrapeNeedsNoSession asserts the Prometheus scrape sits outside
+// the session guard: a scrape (no cookie) gets 200 text/plain on the
+// localhost-only listener.
+func TestMetricsScrapeNeedsNoSession(t *testing.T) {
+	srv, _, _ := newTestServer(t)
+	req := httptest.NewRequest("GET", "/metrics", nil)
+	resp, err := srv.App().Test(req)
+	if err != nil {
+		t.Fatalf("app test: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("status: got %d want 200 (no session guard on the scrape)", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/plain") {
+		t.Errorf("content type: got %q want text/plain", ct)
+	}
+	if !strings.Contains(string(body), "linguine_test_metric 1") {
+		t.Errorf("scrape body: got %q", string(body))
+	}
 }
 
 func TestLoginRejectsNonAdminKey(t *testing.T) {

@@ -332,6 +332,24 @@ func (r *nodeRegistry) syncCatalog(e *nodeEntry) {
 	r.mu.Unlock()
 }
 
+// dropNode removes a node from the registry outright — the graceful-goodbye
+// path: the node is immediately ineligible for selection instead of waiting
+// out the staleness window. Unknown ids are a no-op.
+func (r *nodeRegistry) dropNode(id string) {
+	r.mu.Lock()
+	e, ok := r.byID[id]
+	if !ok {
+		r.mu.Unlock()
+		return
+	}
+	delete(r.byID, id)
+	if r.byPipe[e.pipe] == e {
+		delete(r.byPipe, e.pipe)
+	}
+	r.order = removeString(r.order, id)
+	r.mu.Unlock()
+}
+
 // staleIDs returns the ids of nodes whose last heartbeat is older than the
 // staleness window, for the offline sweeper's persisted-status pass.
 func (r *nodeRegistry) staleIDs() []string {

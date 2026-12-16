@@ -94,7 +94,8 @@ type Server struct {
 	capabilities *capability.Repo
 	nodes        *nodeRegistry
 	corsOrigins  []string
-	sessions     sync.Map // reqID -> chan *protocol.Frame
+	sessions     sync.Map // reqID -> proxySession
+	metrics      balancerMetrics
 	app          *fiber.App
 	httpListen   string
 	tls          config.TLSFiles
@@ -105,6 +106,14 @@ type Server struct {
 	// the shared mesh receive loop, so a slow write cannot stall token
 	// delivery to every active stream.
 	heartbeatQueue chan heartbeatMsg
+}
+
+// proxySession is one in-flight dispatch's frame channel, tagged with the
+// node serving it so a node_lost goodbye can fail exactly that node's
+// sessions.
+type proxySession struct {
+	frames chan *protocol.Frame
+	nodeID string
 }
 
 // heartbeatMsg is a queued worker heartbeat awaiting verification and
@@ -149,6 +158,7 @@ func New(deps Deps) *Server {
 	}
 	app := fiber.New(fiber.Config{BodyLimit: bodyLimit})
 	s := &Server{
+		metrics:           newBalancerMetrics(),
 		nng:               deps.NNG,
 		signer:            deps.Signer,
 		keys:              deps.Keys,
@@ -375,14 +385,20 @@ func (s *Server) handleMeshMessage(msg *mangos.Message) {
 		}
 		return
 	}
+	if env.ReqID == protocol.NodeLostReqID {
+		// A graceful goodbye is rare and cheap (one enrollment lookup); the
+		// promptness is the point — the node must leave the scorer now.
+		s.handleNodeLost(env)
+		return
+	}
 	f, err := protocol.DecodeFrame(env.Payload)
 	if err != nil {
 		return
 	}
 	if v, ok := s.sessions.Load(env.ReqID); ok {
-		ch := v.(chan *protocol.Frame)
+		sess := v.(proxySession)
 		select {
-		case ch <- f:
+		case sess.frames <- f:
 		default:
 			// Backpressure: a slow client's session buffer is full. Dropping
 			// a frame corrupts that one stream; proper flow control is a
@@ -390,6 +406,61 @@ func (s *Server) handleMeshMessage(msg *mangos.Message) {
 			log.Printf("[router] drop frame for %s (session backpressure)", env.ReqID)
 		}
 	}
+}
+
+// handleNodeLost processes a worker's graceful-shutdown goodbye: verify it
+// like a heartbeat (same enrollment token), then drop the node from the
+// fleet — immediately ineligible for selection instead of stale after the
+// window — and fail its in-flight streams with a node_lost error event so
+// clients terminate cleanly rather than idling into the watchdog.
+func (s *Server) handleNodeLost(env *protocol.Envelope) {
+	var hb protocol.Heartbeat
+	if err := json.Unmarshal(env.Payload, &hb); err != nil || hb.NodeID == "" {
+		log.Printf("[router] malformed node_lost frame")
+		return
+	}
+	enr, err := s.signer.Parse(hb.EnrollmentToken)
+	if err != nil {
+		log.Printf("[router] node_lost auth failed for %q: %v", hb.NodeID, err)
+		return
+	}
+	if enr.NodeName != hb.NodeID {
+		return // a goodbye may only speak for its own node
+	}
+	if active, err := s.enrollments.IsActive(context.Background(), enr.ID); err != nil || !active {
+		return
+	}
+	s.nodes.dropNode(enr.NodeName)
+	s.failNodeSessions(enr.NodeName)
+	if s.db != nil {
+		if _, err := s.db.Exec(`UPDATE nodes SET status = 'offline' WHERE id = ? AND status != 'offline'`, enr.NodeName); err != nil {
+			log.Printf("[router] mark node %s offline: %v", enr.NodeName, err)
+		}
+	}
+}
+
+// failNodeSessions terminates every in-flight dispatch of a lost node:
+// an error frame (the scorer's failed-node signal, in the wire error shape
+// so it forwards verbatim) followed by EOF — the streamed error event plus
+// data: [DONE] termination of §7.
+func (s *Server) failNodeSessions(nodeID string) {
+	payload := []byte(`{"error":{"code":"node_lost","message":"node lost mid-stream"}}`)
+	s.sessions.Range(func(_, v any) bool {
+		sess := v.(proxySession)
+		if sess.nodeID != nodeID {
+			return true
+		}
+		for _, f := range []*protocol.Frame{
+			{Type: protocol.FrameTypeError, Payload: payload},
+			{Type: protocol.FrameTypeEOF},
+		} {
+			select {
+			case sess.frames <- f:
+			default: // a full buffer means the client is long gone anyway
+			}
+		}
+		return true
+	})
 }
 
 // heartbeatLoop consumes queued heartbeats in arrival order, one at a time,
@@ -672,7 +743,7 @@ func (s *Server) handleIngress(path string) func(fiber.Ctx) error {
 		}
 		reqID := uuid.NewString()
 		ch := make(chan *protocol.Frame, sessionBufferSize)
-		s.sessions.Store(reqID, ch)
+		s.sessions.Store(reqID, proxySession{frames: ch, nodeID: node.id})
 		streamed := isStream(body)
 		// Streaming requests ask the engine for its final usage chunk so the
 		// audit captures token counts. When the router injects the request,
@@ -736,9 +807,12 @@ func (s *Server) streamResponse(c fiber.Ctx, reqID string, node *nodeEntry, ch c
 			f, timedOut := s.nextFrame(idle, ch)
 			if timedOut {
 				// The worker went silent mid-stream. Fail the request cleanly
-				// rather than holding the goroutine, session and client
-				// connection forever, and tell the worker to stop generating.
-				fmt.Fprintf(w, "data: {\"error\":{\"message\":\"upstream idle timeout\"}}\n\n")
+				// (§7: a node_lost error event plus data: [DONE], so no client
+				// ever hangs) rather than holding the goroutine, session and
+				// client connection forever, and tell the worker to stop
+				// generating.
+				fmt.Fprintf(w, "data: {\"error\":{\"code\":\"node_lost\",\"message\":\"upstream idle timeout\"}}\n\n")
+				fmt.Fprintf(w, "data: [DONE]\n\n")
 				_ = w.Flush()
 				s.recordAudit(ac, fiber.StatusGatewayTimeout, "upstream idle timeout")
 				s.abortDispatch(node, reqID, "upstream idle timeout")
@@ -770,7 +844,16 @@ func (s *Server) streamResponse(c fiber.Ctx, reqID string, node *nodeEntry, ch c
 				s.recordAudit(ac, fiber.StatusOK, "")
 				return
 			case protocol.FrameTypeError:
-				fmt.Fprintf(w, "data: {\"error\":{\"message\":%q}}\n\n", string(f.Payload))
+				// A payload that is already an error object (e.g. the
+				// node_lost goodbye) forwards verbatim; anything else is
+				// wrapped as the message. Either way the stream ends with
+				// data: [DONE] — a clean SSE termination per §7.
+				if strings.HasPrefix(strings.TrimSpace(string(f.Payload)), `{"error"`) {
+					fmt.Fprintf(w, "data: %s\n\n", string(f.Payload))
+				} else {
+					fmt.Fprintf(w, "data: {\"error\":{\"message\":%q}}\n\n", string(f.Payload))
+				}
+				fmt.Fprintf(w, "data: [DONE]\n\n")
 				_ = w.Flush()
 				s.recordAudit(ac, fiber.StatusBadGateway, string(f.Payload))
 				return
@@ -874,13 +957,29 @@ func (s *Server) recordAudit(ac auditContext, status int, errorMessage string) {
 	if served == "" {
 		served = ac.modelReq
 	}
+	// Metrics: every completion funnels through here, so the scrape shows
+	// the fleet's real traffic — and the scheduler's evidence loop sees the
+	// same rows the audit does.
+	s.metrics.requests.add(served, 1)
+	if status >= 400 {
+		s.metrics.failures.add(served, 1)
+	}
+	if ac.wasModelSwapped {
+		s.metrics.swaps.add(served, 1)
+	}
+	if status >= 200 && status < 300 && ac.completionTokens > 0 {
+		s.metrics.tokens.add(served, int64(ac.completionTokens))
+	}
 	durationMs := int(time.Since(ac.start).Milliseconds())
 	// Generation-active time ≈ total duration minus time to first token
 	// (which covers queueing and prompt processing); completion tokens over
 	// it is the node's generation rate for this model.
-	if status >= 200 && status < 300 && ac.completionTokens > 0 && ac.ttftMs > 0 {
-		if genMs := durationMs - ac.ttftMs; genMs > 0 {
-			s.nodes.stats.observeTPS(ac.nodeID, served, float64(ac.completionTokens)/float64(genMs)*1000)
+	if status >= 200 && status < 300 && ac.ttftMs > 0 {
+		s.metrics.ttft.observe(float64(ac.ttftMs) / 1000)
+		if ac.completionTokens > 0 {
+			if genMs := durationMs - ac.ttftMs; genMs > 0 {
+				s.nodes.stats.observeTPS(ac.nodeID, served, float64(ac.completionTokens)/float64(genMs)*1000)
+			}
 		}
 	}
 	if s.audit == nil {
@@ -904,12 +1003,13 @@ func (s *Server) recordAudit(ac auditContext, status int, errorMessage string) {
 }
 
 // observeTTFT stamps the time to first response byte, once per request;
-// later calls are no-ops. ttftMs doubles as the seen-first-chunk flag:
-// a sub-millisecond first token still records a positive count, so the
-// zero value only ever means "not observed yet".
+// later calls are no-ops. ttftMs doubles as the seen-first-chunk flag: an
+// observation always stamps at least 1 (Milliseconds() truncates a
+// sub-millisecond first token to 0, which must stay distinguishable from
+// "not observed yet").
 func (ac *auditContext) observeTTFT() {
 	if ac.ttftMs == 0 {
-		ac.ttftMs = int(time.Since(ac.start).Milliseconds())
+		ac.ttftMs = max(1, int(time.Since(ac.start).Milliseconds()))
 	}
 }
 

@@ -2,13 +2,17 @@ package protocol
 
 // Control reqIDs carried in the envelope header. HeartbeatReqID is used for
 // worker→router heartbeat control messages, HeartbeatAckReqID for the
-// router→worker reply, and AbortReqID for router→worker cancellation notices
-// (payload: the reqID of the dispatch to abandon). None collides with a
+// router→worker reply, AbortReqID for router→worker cancellation notices
+// (payload: the reqID of the dispatch to abandon), and NodeLostReqID for the
+// worker's graceful-shutdown goodbye — the router drops the node from the
+// fleet immediately instead of waiting out the staleness window, and fails
+// its in-flight streams with a node_lost error event. None collides with a
 // dispatch reqID because the router generates dispatch reqIDs as UUIDs.
 const (
 	HeartbeatReqID    = "hb"
 	HeartbeatAckReqID = "hba"
 	AbortReqID        = "abort"
+	NodeLostReqID     = "node_lost"
 )
 
 // Connection states a worker self-reports in its heartbeat. Connecting means

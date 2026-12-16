@@ -179,6 +179,7 @@ func serve(configPath string) error {
 		Enrollments:   auth.NewEnrollmentRepo(st.DB(), signer),
 		Audit:         auditRepo,
 		Aliases:       aliases,
+		Metrics:       srv.MetricsText,
 		Nodes:         srv.NodesSnapshot,
 		Claims:        srv.ClaimsSnapshot,
 		Listen:        cfg.Admin.Listen,

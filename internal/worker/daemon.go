@@ -212,8 +212,23 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 }
 
-// Close releases the mesh socket.
-func (d *Daemon) Close() error { return d.mesh.Close() }
+// Close releases the mesh socket. A registered worker first says goodbye:
+// the router drops it from the fleet immediately (instead of waiting out the
+// staleness window) and fails its in-flight streams cleanly. The goodbye is
+// best-effort — a crashed worker simply goes stale — and a short grace lets
+// the queued frame reach the wire before the socket closes.
+func (d *Daemon) Close() error {
+	if state := d.State(); state == protocol.ConnStateRegistered || state == protocol.ConnStateConnecting {
+		hb := protocol.Heartbeat{NodeID: d.nodeID, EnrollmentToken: d.enrollmentToken}
+		if payload, err := json.Marshal(hb); err == nil {
+			env := &protocol.Envelope{ReqID: protocol.NodeLostReqID, Payload: payload}
+			if err := d.mesh.Send(env.Encode()); err == nil {
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+	}
+	return d.mesh.Close()
+}
 
 // IsCleanRunError reports whether a Run error means the daemon shut down on
 // request (as opposed to failing to come up). Callers exit non-zero for any

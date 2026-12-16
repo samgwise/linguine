@@ -112,6 +112,14 @@ func TestStreamingIdleTimeoutEmitsErrorEvent(t *testing.T) {
 	if !strings.Contains(string(got), "upstream idle timeout") {
 		t.Errorf("stream should carry the idle-timeout error event, got %q", string(got))
 	}
+	// §7's clean termination: the error event carries the node_lost code
+	// and the stream ends with data: [DONE].
+	if !strings.Contains(string(got), `"code":"node_lost"`) {
+		t.Errorf("stream should carry the node_lost code, got %q", string(got))
+	}
+	if !strings.Contains(string(got), "data: [DONE]") {
+		t.Errorf("stream should terminate with data: [DONE], got %q", string(got))
+	}
 	if n := sessionCount(h.server); n != 0 {
 		t.Errorf("sessions after timeout: got %d, want 0", n)
 	}

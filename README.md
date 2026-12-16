@@ -691,6 +691,38 @@ linguine admin revoke-enrollment-token --id <token-id>
 A connected worker is dropped on its next heartbeat; revocation is also
 available on the dashboard's worker-keys page.
 
+### Failing workers: node_lost and clean streams
+
+A worker that shuts down gracefully (SIGTERM) says goodbye before closing:
+the router drops it from the fleet immediately — its queued work routes to
+surviving nodes — and fails its in-flight streams with
+`data: {"error":{"code":"node_lost","message":"…"}}` followed by
+`data: [DONE]`. The same termination shape covers a worker that goes silent
+mid-stream: the router's inactivity watchdog (`http.stream_idle_timeout`)
+emits the node_lost event rather than hanging the client. A crashed worker
+(that cannot say goodbye) simply goes stale after the heartbeat window.
+
+### Prometheus metrics
+
+The admin listener answers `GET /metrics` (no session needed — the listener
+is localhost-only by design; front it with your reverse proxy's authz if you
+expose it) in Prometheus text format:
+
+```
+linguine_requests_total{model=...}       # completed /v1 requests
+linguine_failed_generations_total{model=...}
+linguine_tokens_generated_total{model=...}
+linguine_model_swaps_total{model=...}    # dispatches that activated a cold model
+linguine_ttft_seconds                    # time-to-first-token histogram (queue-wait proxy)
+linguine_node_active_requests{node=...}  # balancer internals, per node:
+linguine_node_queued_tokens{node=...}    #   active work, queued work and
+linguine_node_measured_tps{node=...}     #   measured generation rate
+```
+
+These are the tuning evidence for the scheduler's constants: watch swap
+counts against ttft distributions, and per-node throughput against queue
+depths, before adjusting the defaults.
+
 ## Security notes
 
 - `/v1` requires a client API key (`Authorization: Bearer sk-mesh-…`).

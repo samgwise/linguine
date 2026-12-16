@@ -59,6 +59,10 @@ const (
 type Deps struct {
 	Keys  *auth.APIKeyRepo
 	Audit *audit.Repo
+	// Metrics, when set, is scraped unauthenticated at /metrics on this
+	// localhost-only listener: Prometheus text format rendered by the
+	// router (balancer counters, histogram and per-node gauges).
+	Metrics func() string
 	// Aliases, when set, enables the model aliases page for managing the
 	// router's public model names.
 	Aliases *alias.Repo
@@ -86,6 +90,7 @@ type Server struct {
 	aliases       *alias.Repo
 	nodes         func() []fleet.NodeView
 	claims        func() []fleet.NodeView
+	metrics       func() string
 	app           *fiber.App
 	listen        string
 	sessionSecret []byte
@@ -118,6 +123,7 @@ func New(deps Deps) *Server {
 		aliases:       deps.Aliases,
 		nodes:         deps.Nodes,
 		claims:        deps.Claims,
+		metrics:       deps.Metrics,
 		listen:        deps.Listen,
 		sessionSecret: deps.SessionSecret,
 		app:           app,
@@ -135,6 +141,10 @@ func (s *Server) registerRoutes() {
 	// Static assets sit outside the session guard so the login page can load
 	// htmx before authentication.
 	s.app.Get("/admin/static/htmx.min.js", s.staticJS("htmx.min.js", true))
+	// The metrics scrape sits outside the session guard too: it is scraped
+	// by Prometheus, not browsed by operators, and the listener is
+	// localhost-only by design.
+	s.app.Get("/metrics", s.metricsScrape)
 	s.app.Get("/admin/static/copy.js", s.staticJS("copy.js", false))
 	// The Content-Security-Policy header is applied to every admin response,
 	// including the login page, so script execution is constrained regardless
@@ -164,6 +174,16 @@ func (s *Server) registerRoutes() {
 	s.app.Get("/admin/aliases", s.aliasesPage)
 	s.app.Post("/admin/aliases", s.aliasesCreate)
 	s.app.Post("/admin/aliases/:alias/remove", s.aliasesRemove)
+}
+
+// metricsScrape answers a Prometheus scrape with the router's rendered
+// exposition.
+func (s *Server) metricsScrape(c fiber.Ctx) error {
+	c.Set(fiber.HeaderContentType, "text/plain; version=1.0.0; charset=utf-8")
+	if s.metrics == nil {
+		return c.SendString("")
+	}
+	return c.SendString(s.metrics())
 }
 
 // cspHeader sets a strict Content-Security-Policy on admin pages. htmx is
