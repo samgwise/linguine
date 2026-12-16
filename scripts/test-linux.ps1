@@ -53,14 +53,16 @@ try {
     )
 
     # The image matches the Go version in go.mod. No bind mount: on a
-    # Windows-mounted volume every file operation pays 9p/virtiofs latency
-    # and the tight-timing integration tests (mesh heartbeats + SQLite) hang.
+    # Windows-mounted volume every file operation pays 9p/virtiofs latency,
+    # which multi-minutes the suite.
     # The tar excludes .git — not needed for testing, and the bulk of the
     # tree. Untracked files are included: this tests the working tree as it
     # stands, not the committed state.
     $image = 'docker.io/library/golang:1.25'
+    # Arguments travel as argv ("$@"), never spliced into the shell string,
+    # so regexes with pipes and other metacharacters stay intact.
     tar.exe -cf - --exclude=.git . |
-        podman run -i --rm @volumes $image sh -c "mkdir -p /app && tar -xf - -C /app && cd /app && go test $($goArgs -join ' ')"
+        podman run -i --rm @volumes $image sh -c 'mkdir -p /app && tar -xf - -C /app && cd /app && exec go test "$@"' sh @goArgs
 
     exit $LASTEXITCODE
 }
