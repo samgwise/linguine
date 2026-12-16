@@ -50,6 +50,36 @@ func TestParseFormModelEmptyWhenAbsent(t *testing.T) {
 	}
 }
 
+func TestParseRequirements(t *testing.T) {
+	// Named profile.
+	reqs, ok := ParseRequirements([]byte(`{"requirements":{"profile":"coding-small"}}`))
+	if !ok || reqs.Profile != "coding-small" || len(reqs.Flags) != 0 {
+		t.Errorf("named profile: got %+v/%v", reqs, ok)
+	}
+	// Flag-shaped requirements: everything but profile lands in Flags.
+	reqs, ok = ParseRequirements([]byte(`{"requirements":{"coding":true,"vision":false,"context":128000,"reasoning":"high"}}`))
+	if !ok || reqs.Profile != "" || len(reqs.Flags) != 4 {
+		t.Errorf("flag-shaped: got %+v/%v", reqs, ok)
+	}
+	if reqs.Flags["coding"] != true || reqs.Flags["vision"] != false || reqs.Flags["reasoning"] != "high" {
+		t.Errorf("flag values: got %+v", reqs.Flags)
+	}
+	if _, isNum := reqs.Flags["context"].(float64); !isNum {
+		t.Errorf("numeric flag: got %T want float64", reqs.Flags["context"])
+	}
+	// Absent, empty and null requirements are exact-model requests.
+	for _, body := range []string{
+		`{"model":"m"}`,
+		`{"requirements":{}}`,
+		`{"requirements":null}`,
+		`junk`,
+	} {
+		if _, ok := ParseRequirements([]byte(body)); ok {
+			t.Errorf("%s: expected no requirements", body)
+		}
+	}
+}
+
 func TestRequestModelByPath(t *testing.T) {
 	jsonBody := []byte(`{"model":"llama-3.1-8b"}`)
 	formBody, ctype := multipartBody(t, map[string]string{"model": "whisper-large-v3"})

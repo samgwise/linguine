@@ -75,6 +75,39 @@ func RequestModel(path, contentType string, body []byte) string {
 	return ParseModel(body)
 }
 
+// Requirements is a request's parsed `requirements` object — the
+// capability-based alternative to naming `model` exactly (vision.md §5): an
+// optional named profile plus capability flags the resolver matches against
+// the profile registry.
+type Requirements struct {
+	// Profile names a registry row directly when set.
+	Profile string
+	// Flags are the remaining requirements keys (e.g. {"coding": true,
+	// "context": 128000}) — matched against profiles' capabilities.
+	Flags map[string]any
+}
+
+// ParseRequirements extracts the request's `requirements` object. ok is
+// false for bodies without one (or with an empty/null object) — those are
+// exact-model requests.
+func ParseRequirements(body []byte) (Requirements, bool) {
+	var v struct {
+		Requirements map[string]any `json:"requirements"`
+	}
+	if err := json.Unmarshal(body, &v); err != nil || len(v.Requirements) == 0 {
+		return Requirements{}, false
+	}
+	reqs := Requirements{Flags: make(map[string]any, len(v.Requirements))}
+	for k, val := range v.Requirements {
+		if k == "profile" {
+			reqs.Profile, _ = val.(string)
+			continue
+		}
+		reqs.Flags[k] = val
+	}
+	return reqs, reqs.Profile != "" || len(reqs.Flags) > 0
+}
+
 // Usage carries the token counts an engine reports for one request.
 type Usage struct {
 	PromptTokens     int `json:"prompt_tokens"`

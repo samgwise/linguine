@@ -638,6 +638,34 @@ audit log; the worker reports its average activation time) — set
 `swap_penalty_override` on a `[[resources]]` entry to pin a swap cost
 manually. Untargeted requests fall back to least-connections.
 
+### Capability profiles (requirements routing)
+
+Routing by model name couples clients to weight files: when the fleet's
+catalog evolves, callers must be updated. The ingress therefore accepts a
+`requirements` object instead of `model` — the resolver turns it into an
+ordered candidate model set, and the cost-aware balancer dispatches to the
+cheapest node across the union of nodes claiming any candidate. A request
+lands on whichever hot node satisfies the capability rather than waiting on
+one named model; the winning candidate is rewritten into the dispatch the
+same way an alias is, so the worker's engine sees a real model.
+
+```sh
+linguine admin create-profile \
+  --profile coding-small \
+  --models "deepseek-coder-6.7b,qwen-coder-7b" \
+  --capabilities '{"coding": true, "vision": false}'
+linguine admin list-profiles
+linguine admin remove-profile --profile coding-small
+```
+
+Requirements are either a named profile (`"requirements": {"profile":
+"coding-small"}`) or capability flags (`{"requirements": {"coding": true,
+"vision": false, "reasoning": "high"}}`) matched against the registry: the
+first profile — in creation order — whose capabilities agree with every
+requested key wins. `model` stays first-class; exact-model requests bypass
+the registry entirely. Profiles persist in SQLite and survive restarts;
+authoring is CLI-first (a dashboard page can come later).
+
 ### Session affinity
 
 A chat conversation's turns carry no session id, but they are recognisable:

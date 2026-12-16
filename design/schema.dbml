@@ -6,9 +6,9 @@
 // in sync with the implemented migrations in internal/store/migrations/*.sql.
 // Phase 0 implemented auth + node inventory; Phase 1a adds the node model
 // catalog and request audit log; migration 008 adds the metrics aggregation
-// indexes over the audit log; migration 010 adds session affinity. Swap logs,
-// KV-cache stats and capability profiles arrive in later phases and are added
-// here when their migrations land.
+// indexes over the audit log; migration 010 adds session affinity;
+// migration 011 adds the capability profile registry. Swap logs and KV-cache
+// stats arrive in later phases and are added here when their migrations land.
 // ============================================================================
 
 Project linguine {
@@ -142,6 +142,21 @@ Table sessions {
   }
 
   Note: 'Router-side session→node memory for KV-cache affinity: a follow-up turn pins to the session\'s node while it is healthy, and the scorer subtracts the conversation\'s replay-cost estimate there (the engine\'s prompt cache likely still holds the prefix) — affinity breaks under load exactly when the pinned node\'s wait exceeds the replay cost. Survives router restarts (WAL); lives in the same database as the audit log.'
+}
+
+// ----------------------------------------------------------------------------
+// Capability profiles
+// ----------------------------------------------------------------------------
+
+Table capability_profiles {
+  profile      text [pk, not null, note: 'Named capability bundle clients reference via requirements.profile']
+  candidates   text [not null, note: 'JSON array of candidate model names, ordered — order is the preference/tie-break when node scores tie']
+  capabilities text [not null, default: `'{}'`', note: "JSON object of capability flags (e.g. {\"coding\": true, \"vision\": false}) that flag-shaped requirements match against; first profile in creation order whose capabilities agree with every requested key wins"]
+  constraints  text [not null, default: `'{}'`', note: 'JSON object reserved for candidate-side filtering (e.g. min_context) once the catalog carries model metadata']
+  created_at   datetime [not null, default: `CURRENT_TIMESTAMP`]
+  updated_at   datetime [not null, default: `CURRENT_TIMESTAMP`]
+
+  Note: 'Operator-authored (admin CLI now, dashboard later) registry behind requirements-based routing: the resolver turns a request\'s requirements into an ordered candidate model set, and the cost-aware balancer picks the cheapest node across the union of nodes claiming any candidate. Model stays first-class: an exact model request bypasses the registry entirely.'
 }
 
 Table admin_audit_logs {

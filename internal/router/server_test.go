@@ -16,6 +16,7 @@ import (
 
 	"github.com/samgw/linguine/internal/audit"
 	"github.com/samgw/linguine/internal/auth"
+	"github.com/samgw/linguine/internal/capability"
 	"github.com/samgw/linguine/internal/catalog"
 	"github.com/samgw/linguine/internal/config"
 	"github.com/samgw/linguine/internal/engine"
@@ -77,17 +78,22 @@ func setupWithOptions(t *testing.T, staleAfter time.Duration, configure func(*De
 		t.Fatalf("listen: %v", err)
 	}
 
+	capabilities, err := capability.NewRepo(db)
+	if err != nil {
+		t.Fatalf("new capability repo: %v", err)
+	}
 	deps := Deps{
-		NNG:         nng,
-		Signer:      signer,
-		Keys:        keys,
-		Enrollments: enrollments,
-		Audit:       audit.NewRepo(db, 256),
-		DB:          db,
-		HTTPListen:  "127.0.0.1:0",
-		TLS:         config.TLSFiles{},
-		StaleAfter:  staleAfter,
-		Clock:       clk,
+		NNG:          nng,
+		Signer:       signer,
+		Keys:         keys,
+		Enrollments:  enrollments,
+		Audit:        audit.NewRepo(db, 256),
+		DB:           db,
+		Capabilities: capabilities,
+		HTTPListen:   "127.0.0.1:0",
+		TLS:          config.TLSFiles{},
+		StaleAfter:   staleAfter,
+		Clock:        clk,
 	}
 	if configure != nil {
 		configure(&deps)

@@ -14,6 +14,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -30,6 +31,7 @@ import (
 	"github.com/samgw/linguine/internal/alias"
 	"github.com/samgw/linguine/internal/audit"
 	"github.com/samgw/linguine/internal/auth"
+	"github.com/samgw/linguine/internal/capability"
 	"github.com/samgw/linguine/internal/config"
 	"github.com/samgw/linguine/internal/mesh"
 	"github.com/samgw/linguine/internal/router"
@@ -80,10 +82,13 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  admin create-enrollment-token  create a worker enrollment token")
 	fmt.Fprintln(os.Stderr, "  admin revoke-key               revoke an API key by id")
 	fmt.Fprintln(os.Stderr, "  admin revoke-enrollment-token  revoke a worker enrollment token by id")
-	fmt.Fprintln(os.Stderr, "  admin create-alias             alias a public model name to an advertised model")
-	fmt.Fprintln(os.Stderr, "  admin remove-alias             remove a model alias")
-	fmt.Fprintln(os.Stderr, "  admin list-aliases             list all model aliases")
-	fmt.Fprintln(os.Stderr, "  version                        print the build version")
+	fmt.Fprintf(os.Stderr, "  admin create-alias             alias a public model name to an advertised model")
+	fmt.Fprintf(os.Stderr, "  admin remove-alias             remove a model alias")
+	fmt.Fprintf(os.Stderr, "  admin list-aliases             list all model aliases")
+	fmt.Fprintf(os.Stderr, "  admin create-profile           define a capability profile (requirements routing)")
+	fmt.Fprintf(os.Stderr, "  admin remove-profile           remove a capability profile")
+	fmt.Fprintf(os.Stderr, "  admin list-profiles            list all capability profiles")
+	fmt.Fprintf(os.Stderr, "  version                        print the build version")
 }
 
 func exitOnErr(err error) {
@@ -112,6 +117,10 @@ func serve(configPath string) error {
 	aliases, err := alias.NewRepo(st.DB())
 	if err != nil {
 		return fmt.Errorf("open alias repo: %w", err)
+	}
+	capabilities, err := capability.NewRepo(st.DB())
+	if err != nil {
+		return fmt.Errorf("open capability repo: %w", err)
 	}
 
 	signer, err := auth.LoadOrCreateSigner(cfg.Signer.KeyPath)
@@ -149,6 +158,7 @@ func serve(configPath string) error {
 		Audit:              auditRepo,
 		DB:                 st.DB(),
 		Aliases:            aliases,
+		Capabilities:       capabilities,
 		HTTPListen:         cfg.HTTP.Listen,
 		TLS:                cfg.HTTP.TLS,
 		CORSAllowedOrigins: cfg.HTTP.CORSAllowedOrigins,
@@ -188,7 +198,7 @@ func serve(configPath string) error {
 
 func admin(configPath string, args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("admin requires a subcommand: create-key | create-enrollment-token | revoke-key | revoke-enrollment-token | create-alias | remove-alias | list-aliases")
+		return fmt.Errorf("admin requires a subcommand: create-key | create-enrollment-token | revoke-key | revoke-enrollment-token | create-alias | remove-alias | list-aliases | create-profile | remove-profile | list-profiles")
 	}
 	switch args[0] {
 	case "create-key":
@@ -205,6 +215,12 @@ func admin(configPath string, args []string) error {
 		return adminRemoveAlias(configPath, args[1:])
 	case "list-aliases":
 		return adminListAliases(configPath)
+	case "create-profile":
+		return adminCreateProfile(configPath, args[1:])
+	case "remove-profile":
+		return adminRemoveProfile(configPath, args[1:])
+	case "list-profiles":
+		return adminListProfiles(configPath)
 	default:
 		return fmt.Errorf("unknown admin command %q", args[0])
 	}
@@ -268,6 +284,106 @@ func adminRemoveAlias(configPath string, args []string) error {
 		return err
 	}
 	fmt.Printf("Alias %s removed.\n", *aliasName)
+	return nil
+}
+
+// openCapabilityRepo opens the store and the profile registry over it.
+func openCapabilityRepo(configPath string) (*store.Store, *capability.Repo, error) {
+	cfg, err := config.LoadRouter(configPath)
+	if err != nil {
+		return nil, nil, err
+	}
+	st, err := store.Open(context.Background(), cfg.DB.Path)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open store: %w", err)
+	}
+	repo, err := capability.NewRepo(st.DB())
+	if err != nil {
+		_ = st.Close()
+		return nil, nil, err
+	}
+	return st, repo, nil
+}
+
+func adminCreateProfile(configPath string, args []string) error {
+	fs := flag.NewFlagSet("admin create-profile", flag.ExitOnError)
+	name := fs.String("profile", "", "profile name clients reference via requirements.profile")
+	models := fs.String("models", "", "comma-separated candidate models in preference order (ties prefer the earlier)")
+	capabilities := fs.String("capabilities", "", "JSON object of capability flags flag-shaped requirements match against (e.g. '{\"coding\": true, \"vision\": false}')")
+	constraints := fs.String("constraints", "{}", "JSON object reserved for candidate-side filtering (e.g. min_context)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *name == "" || *models == "" {
+		return fmt.Errorf("--profile and --models are required")
+	}
+	var cand []string
+	for _, m := range strings.Split(*models, ",") {
+		if m = strings.TrimSpace(m); m != "" {
+			cand = append(cand, m)
+		}
+	}
+	var caps map[string]any
+	if err := json.Unmarshal([]byte(*capabilities), &caps); err != nil {
+		return fmt.Errorf("--capabilities must be a JSON object: %w", err)
+	}
+	var cons map[string]any
+	if err := json.Unmarshal([]byte(*constraints), &cons); err != nil {
+		return fmt.Errorf("--constraints must be a JSON object: %w", err)
+	}
+	st, repo, err := openCapabilityRepo(configPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := repo.Create(context.Background(), capability.Profile{
+		Name: *name, Candidates: cand, Capabilities: caps, Constraints: cons,
+	}); err != nil {
+		return err
+	}
+	fmt.Printf("Profile created: %s -> [%s]\n", *name, strings.Join(cand, ", "))
+	return nil
+}
+
+func adminRemoveProfile(configPath string, args []string) error {
+	fs := flag.NewFlagSet("admin remove-profile", flag.ExitOnError)
+	name := fs.String("profile", "", "the profile to remove")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *name == "" {
+		return fmt.Errorf("--profile is required")
+	}
+	st, repo, err := openCapabilityRepo(configPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := repo.Remove(context.Background(), *name); err != nil {
+		return err
+	}
+	fmt.Printf("Profile %s removed.\n", *name)
+	return nil
+}
+
+func adminListProfiles(configPath string) error {
+	st, repo, err := openCapabilityRepo(configPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	profiles, err := repo.List(context.Background())
+	if err != nil {
+		return err
+	}
+	if len(profiles) == 0 {
+		fmt.Println("No capability profiles defined.")
+		return nil
+	}
+	for _, p := range profiles {
+		caps, _ := json.Marshal(p.Capabilities)
+		fmt.Printf("%s -> [%s] capabilities: %s\n", p.Name, strings.Join(p.Candidates, ", "), caps)
+	}
 	return nil
 }
 

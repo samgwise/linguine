@@ -28,6 +28,7 @@ import (
 	"github.com/samgw/linguine/internal/alias"
 	"github.com/samgw/linguine/internal/audit"
 	"github.com/samgw/linguine/internal/auth"
+	"github.com/samgw/linguine/internal/capability"
 	"github.com/samgw/linguine/internal/config"
 	"github.com/samgw/linguine/internal/mesh"
 	"github.com/samgw/linguine/internal/protocol"
@@ -55,9 +56,12 @@ type Deps struct {
 	Audit       *audit.Repo
 	DB          *sql.DB
 	Aliases     *alias.Repo // nil disables alias resolution (tests)
-	HTTPListen  string
-	TLS         config.TLSFiles
-	StaleAfter  time.Duration // 0 uses the default (nodeStaleAfter)
+	// Capabilities is the profile registry behind requirements-based
+	// routing (vision.md §5); nil disables requirements resolution.
+	Capabilities *capability.Repo
+	HTTPListen   string
+	TLS          config.TLSFiles
+	StaleAfter   time.Duration // 0 uses the default (nodeStaleAfter)
 	// BodyLimit caps ingress request bodies in bytes; 0 uses the default.
 	BodyLimit int
 	// StreamIdleTimeout fails a proxied response that has gone silent; 0
@@ -79,21 +83,22 @@ type Deps struct {
 // that authenticates clients, selects a worker, and proxies streamed
 // completions over the NNG mesh.
 type Server struct {
-	nng         *mesh.Router
-	signer      *auth.Signer
-	keys        *auth.APIKeyRepo
-	enrollments *auth.EnrollmentRepo
-	audit       *audit.Repo
-	db          *sql.DB
-	aliases     *alias.Repo
-	affinity    *affinity.Repo
-	nodes       *nodeRegistry
-	corsOrigins []string
-	sessions    sync.Map // reqID -> chan *protocol.Frame
-	app         *fiber.App
-	httpListen  string
-	tls         config.TLSFiles
-	ln          net.Listener
+	nng          *mesh.Router
+	signer       *auth.Signer
+	keys         *auth.APIKeyRepo
+	enrollments  *auth.EnrollmentRepo
+	audit        *audit.Repo
+	db           *sql.DB
+	aliases      *alias.Repo
+	affinity     *affinity.Repo
+	capabilities *capability.Repo
+	nodes        *nodeRegistry
+	corsOrigins  []string
+	sessions     sync.Map // reqID -> chan *protocol.Frame
+	app          *fiber.App
+	httpListen   string
+	tls          config.TLSFiles
+	ln           net.Listener
 	// streamIdleTimeout bounds a proxied response's frame silence.
 	streamIdleTimeout time.Duration
 	// heartbeatQueue decouples heartbeat handling (SQLite persistence) from
@@ -152,6 +157,7 @@ func New(deps Deps) *Server {
 		db:                deps.DB,
 		aliases:           deps.Aliases,
 		affinity:          affinity.NewRepo(clk, deps.DB, sched.sessionTTL),
+		capabilities:      deps.Capabilities,
 		corsOrigins:       deps.CORSAllowedOrigins,
 		nodes:             newNodeRegistryWithClock(clk, stale, deps.DB, sched),
 		app:               app,
@@ -551,41 +557,113 @@ func (s *Server) handleIngress(path string) func(fiber.Ctx) error {
 			model = target
 			body = protocol.RewriteModel(body, target)
 		}
+		// Capability resolution (vision.md §5): a chat request may carry
+		// `requirements` instead of naming a model — the profile registry
+		// turns them into an ordered candidate model set, and the balancer
+		// below picks the cheapest node across the union of nodes claiming
+		// any candidate. Model stays first-class: an exact `model` bypasses
+		// the registry. A request with neither model nor requirements is
+		// untargeted (least-connections).
+		var candidates []string
+		profileName := ""
+		if path == protocol.IngressChatCompletions && model == "" && s.capabilities != nil {
+			reqs, hasReqs := protocol.ParseRequirements(body)
+			if hasReqs {
+				resolved, matchedProfile, resolvedOk := s.capabilities.Resolve(reqs)
+				if !resolvedOk {
+					message := fmt.Sprintf("no capability profile matching requirements %v", reqs.Flags)
+					if reqs.Profile != "" {
+						message = fmt.Sprintf("no capability profile %q", reqs.Profile)
+					}
+					s.recordAudit(auditContext{
+						apiKeyID: ak.ID, keyName: ak.Name,
+						modelReq: modelRequested, modelServed: model,
+						start: time.Now(),
+					}, fiber.StatusServiceUnavailable, message)
+					return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": fiber.Map{"message": message}})
+				}
+				candidates = resolved
+				profileName = matchedProfile
+				modelRequested = profileName // the audit row names the profile that resolved the candidates
+			}
+		}
+		if model != "" {
+			// Model stays first-class: an exact request is a one-candidate
+			// set (candidates nil would mean untargeted below).
+			candidates = []string{model}
+		}
 		// Session affinity (chat bodies with messages only): a conversation's
 		// follow-up turns hint their previous node, whose prompt cache likely
 		// still holds the KV — the scorer subtracts the replay cost there, so
 		// the session stays pinned until the node's queue wait outgrows it.
+		// For requirements requests the profile anchors the session: every
+		// turn resolving to the same profile shares it.
+		anchor := model
+		if anchor == "" {
+			anchor = profileName
+		}
 		sid := ""
-		var hint *sessionHint
-		if path == protocol.IngressChatCompletions && model != "" && s.affinity != nil {
-			sid = affinity.SessionID(ak.ID, model, body)
+		var pinnedNode string
+		if path == protocol.IngressChatCompletions && anchor != "" && s.affinity != nil {
+			sid = affinity.SessionID(ak.ID, anchor, body)
 			if sid != "" {
 				if row, ok := s.affinity.Lookup(sid); ok {
-					hint = &sessionHint{
-						nodeID:   row.NodeID,
-						replayMs: float64(s.nodes.replayFor(model).Milliseconds()),
-					}
+					pinnedNode = row.NodeID
 				}
 			}
 		}
-		decision, ok := s.nodes.selectNodeForModel(model, hint)
-		if !ok {
+		hintFor := func(cand string) *sessionHint {
+			if pinnedNode == "" {
+				return nil
+			}
+			return &sessionHint{
+				nodeID:   pinnedNode,
+				replayMs: float64(s.nodes.replayFor(cand).Milliseconds()),
+			}
+		}
+		// Union scoring: the cheapest (node, candidate) pair wins, candidate
+		// order breaking ties (an earlier candidate is the operator's
+		// preference).
+		var best dispatchDecision
+		bestModel := ""
+		if candidates == nil {
+			// Untargeted: plain least-connections fallback.
+			best, _ = s.nodes.selectNodeForModel("", nil)
+		} else {
+			for _, cand := range candidates {
+				d, ok := s.nodes.selectNodeForModel(cand, hintFor(cand))
+				if ok && (best.node == nil || d.scoreMs < best.scoreMs) {
+					best, bestModel = d, cand
+				}
+			}
+		}
+		if best.node == nil {
 			// A targeted request that no node claims gets a specific message so
 			// clients can tell a missing model apart from an empty fleet.
 			message := "no worker available"
-			if model != "" {
+			switch {
+			case profileName != "":
+				message = fmt.Sprintf("no worker serving any candidate of profile %q", profileName)
+			case model != "":
 				message = fmt.Sprintf("no worker serving model %q", model)
 			}
 			s.recordAudit(auditContext{
 				apiKeyID:    ak.ID,
 				keyName:     ak.Name,
 				modelReq:    modelRequested,
-				modelServed: model,
+				modelServed: bestModel,
 				start:       time.Now(),
 			}, fiber.StatusServiceUnavailable, message)
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": fiber.Map{"message": message}})
 		}
-		node := decision.node
+		node := best.node
+		if bestModel != model {
+			// The balancer picked a candidate model on the client's behalf:
+			// rewrite the body so the worker's engine selection and the engine
+			// itself see the model that will actually serve it.
+			model = bestModel
+			body = protocol.RewriteModel(body, model)
+		}
 		if sid != "" {
 			// Pin (or move) the session to the node actually chosen — the
 			// pinned node when the replay credit kept it competitive, else
@@ -628,7 +706,7 @@ func (s *Server) handleIngress(path string) func(fiber.Ctx) error {
 			start:           time.Now(),
 			streamed:        streamed,
 			dropUsageChunk:  dropUsageChunk,
-			wasModelSwapped: decision.needsSwap,
+			wasModelSwapped: best.needsSwap,
 		}
 		if ac.streamed {
 			return s.streamResponse(c, reqID, node, ch, ac)
