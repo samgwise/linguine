@@ -504,12 +504,12 @@ const homeSource = `{{define "content"}}
 // nodesTableSource is the fragment polled by htmx; it is also embedded in the
 // full nodes page via the "content" block below, so the two always stay in sync.
 const nodesTableSource = `{{define "nodes_table"}}
-<table hx-trigger="every 5s" hx-get="/admin/nodes" hx-target="this" hx-swap="outerHTML"><thead><tr><th>Node</th><th>Status</th><th>Active model</th><th>VRAM free / total (MB)</th><th>Active reqs</th><th>Est. TPS</th><th>Catalog</th><th>Last heartbeat</th></tr></thead><tbody>
+<table hx-trigger="every 5s" hx-get="/admin/nodes" hx-target="this" hx-swap="outerHTML"><thead><tr><th>Node</th><th>Status</th><th>Active model</th><th>VRAM free / total (MB)</th><th>Active reqs</th><th>Queued tok</th><th>Measured TPS</th><th>Catalog</th><th>Last heartbeat</th></tr></thead><tbody>
 {{- if not .Nodes}}
-<tr><td colspan="8" class="muted">No workers enrolled.</td></tr>
+<tr><td colspan="9" class="muted">No workers enrolled.</td></tr>
 {{- end}}
 {{range .Nodes}}
-<tr><td><a href="/admin/nodes/{{.ID}}">{{.ID}}</a></td><td><span class="status {{.Status | lower}}">{{statusLabel .}}</span></td><td>{{.Active.Name | orDash}}{{if .Active.Raw}} <span class="alias-chip" title="alias for {{.Active.Raw}}">alias</span>{{end}}</td><td>{{.VRAMFreeMB}} / {{.VRAMTotalMB}}</td><td>{{.ActiveRequests}}</td><td>{{printf "%.1f" .EstimatedTPS}}</td><td>{{range $i, $e := .Catalog}}{{if $i}}, {{end}}{{$e.Name}}{{if $e.Provider}} ({{$e.Provider}}){{end}}{{if $e.Raw}} <span class="alias-chip" title="alias for {{$e.Raw}}">alias</span>{{end}}{{end}}</td><td>{{.LastHeartbeat | fmtTime}}</td></tr>
+<tr><td><a href="/admin/nodes/{{.ID}}">{{.ID}}</a></td><td><span class="status {{.Status | lower}}">{{statusLabel .}}</span></td><td>{{.Active.Name | orDash}}{{if .Active.Raw}} <span class="alias-chip" title="alias for {{.Active.Raw}}">alias</span>{{end}}</td><td>{{.VRAMFreeMB}} / {{.VRAMTotalMB}}</td><td>{{.ActiveRequests}}</td><td>{{.QueuedTokens}}</td><td>{{if .MeasuredTPS}}{{printf "%.1f" .MeasuredTPS}}{{else}}—{{end}}</td><td>{{range $i, $e := .Catalog}}{{if $i}}, {{end}}{{$e.Name}}{{if $e.Provider}} ({{$e.Provider}}){{end}}{{if $e.Raw}} <span class="alias-chip" title="alias for {{$e.Raw}}">alias</span>{{end}}{{end}}</td><td>{{.LastHeartbeat | fmtTime}}</td></tr>
 {{- end}}
 </tbody></table>
 {{end}}`
@@ -527,7 +527,8 @@ const nodeDetailSource = `{{define "content"}}
 <tr><th>Active model</th><td>{{.N.Active.Name | orDash}}{{if .N.Active.Raw}} <span class="alias-chip" title="alias for {{.N.Active.Raw}}">alias</span> <span class="muted">{{.N.Active.Raw}}</span>{{end}}</td></tr>
 <tr><th>VRAM free / total (MB)</th><td>{{.N.VRAMFreeMB}} / {{.N.VRAMTotalMB}}</td></tr>
 <tr><th>Active requests</th><td>{{.N.ActiveRequests}}</td></tr>
-<tr><th>Estimated TPS</th><td>{{printf "%.1f" .N.EstimatedTPS}}</td></tr>
+<tr><th>Queued tokens</th><td>{{.N.QueuedTokens}}</td></tr>
+<tr><th>Measured TPS</th><td>{{if .N.MeasuredTPS}}{{printf "%.1f" .N.MeasuredTPS}}{{else}}—{{end}}</td></tr>
 <tr><th>Last heartbeat</th><td>{{.N.LastHeartbeat | fmtTime}}</td></tr>
 </tbody></table></div>
 <div class="card"><h2>Catalog</h2><p>{{range $i, $e := .N.Catalog}}{{if $i}}, {{end}}{{$e.Name}}{{if $e.Provider}} ({{$e.Provider}}){{end}}{{if $e.Raw}} <span class="alias-chip" title="alias for {{$e.Raw}}">alias</span> <span class="muted">{{$e.Raw}}</span>{{end}}{{end}}</p></div>

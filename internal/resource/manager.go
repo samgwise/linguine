@@ -70,6 +70,10 @@ type Config struct {
 	// slow) can pin the cost the router plans around. Zero uses the
 	// measurement.
 	SwapPenaltyOverride time.Duration
+	// VRAMMB is the resource's declared hardware requirement (advisory):
+	// advertised in heartbeats so the router's VRAM-penalty term can prefer
+	// nodes whose free VRAM fits the model. Never enforced against the host.
+	VRAMMB uint64
 }
 
 // Entry is a snapshot of one resource's lifecycle state for heartbeat and
@@ -92,6 +96,8 @@ type Entry struct {
 	// SwapPenaltyOverrideMs mirrors the configured operator override (0 =
 	// unset); carried to the scheduler alongside the measured average.
 	SwapPenaltyOverrideMs int64
+	// VRAMMB mirrors the resource's declared hardware requirement.
+	VRAMMB uint64
 }
 
 // managed is the Manager's record for one registered resource.
@@ -266,6 +272,7 @@ func (m *Manager) Snapshot() []Entry {
 			LastActivationMs:      r.lastActivationMs,
 			AvgActivationMs:       int64(math.Round(r.avgActivationMs)),
 			SwapPenaltyOverrideMs: r.cfg.SwapPenaltyOverride.Milliseconds(),
+			VRAMMB:                r.cfg.VRAMMB,
 		})
 	}
 	return out

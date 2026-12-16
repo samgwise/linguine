@@ -142,17 +142,18 @@ func serve(configPath string) error {
 	}
 
 	srv := router.New(router.Deps{
-		NNG:                    nng,
-		Signer:                 signer,
-		Keys:                   auth.NewAPIKeyRepo(st.DB()),
-		Enrollments:            auth.NewEnrollmentRepo(st.DB(), signer),
-		Audit:                  auditRepo,
-		DB:                     st.DB(),
-		Aliases:                aliases,
-		HTTPListen:             cfg.HTTP.Listen,
-		TLS:                    cfg.HTTP.TLS,
-		CORSAllowedOrigins:     cfg.HTTP.CORSAllowedOrigins,
-		DefaultRequestDuration: cfg.Scheduling.DefaultRequestDuration.D(),
+		NNG:                nng,
+		Signer:             signer,
+		Keys:               auth.NewAPIKeyRepo(st.DB()),
+		Enrollments:        auth.NewEnrollmentRepo(st.DB(), signer),
+		Audit:              auditRepo,
+		DB:                 st.DB(),
+		Aliases:            aliases,
+		HTTPListen:         cfg.HTTP.Listen,
+		TLS:                cfg.HTTP.TLS,
+		CORSAllowedOrigins: cfg.HTTP.CORSAllowedOrigins,
+		DefaultTPS:         cfg.Scheduling.DefaultTPS,
+		VRAMPenalty:        cfg.Scheduling.VRAMPenalty.D(),
 	})
 	ln, err := srv.Start(ctx)
 	if err != nil {

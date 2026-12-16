@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -18,6 +19,14 @@ import (
 	"github.com/samgw/linguine/internal/protocol"
 	"github.com/samgw/linguine/internal/resource"
 )
+
+// usageMarker is the JSON key that identifies a response chunk carrying a
+// usage object; chunks containing it are retained (capped) so the job can
+// feed the per-model token average on completion.
+var usageMarker = []byte(`"usage"`)
+
+// usageBufCap bounds the retained usage-carrying response tail.
+const usageBufCap = 64 << 10
 
 // DefaultHeartbeatInterval is the gap between worker heartbeats once
 // registered with the router. Until the first ack arrives the daemon ticks
@@ -51,6 +60,11 @@ type Daemon struct {
 	tlsConfig         *tls.Config       // nil for ws:// or inproc://
 	proxyURL          string            // empty -> HTTP_PROXY/HTTPS_PROXY env
 	resources         *resource.Manager // managed resources; nil = none configured
+	// tokens is the per-model completion-token average (observed from
+	// response usage) and ledger the in-flight dispatches' remaining-work
+	// estimates; together they are the heartbeat's queued_tokens telemetry.
+	tokens *tokenStats
+	ledger *tokenLedger
 
 	mu sync.Mutex
 	// jobs tracks in-flight dispatches by reqID so a router abort frame can
@@ -142,6 +156,8 @@ func NewDaemon(routerAddr, nodeID, enrollmentToken string, engines *EngineRegist
 		heartbeatInterval: DefaultHeartbeatInterval,
 		state:             protocol.ConnStateConnecting,
 		jobs:              make(map[string]context.CancelFunc),
+		tokens:            newTokenStats(0),
+		ledger:            newTokenLedger(),
 	}
 	for _, o := range opts {
 		o(d)
@@ -266,9 +282,10 @@ func (d *Daemon) sendHeartbeat() {
 		ConnectionState: d.State(),
 		ActiveModel:     d.activeModel,
 		ActiveRequests:  int(d.activeRequests.Load()),
-		// VRAM/TPS are best-effort: proxy engines don't expose them
-		// consistently, so 1a leaves them zero. Phase 1b/2 populates them
-		// from a managed engine's telemetry.
+		QueuedTokens:    d.ledger.queued(),
+		// VRAM totals are best-effort: proxy engines don't expose them
+		// consistently, so they stay zero. Per-model throughput is measured
+		// by the router from the audit log, not self-reported.
 	}
 	if cat := d.engines.Catalog(); len(cat) > 0 {
 		hb.Catalog = cat
@@ -360,7 +377,13 @@ func (d *Daemon) handleJob(ctx context.Context, backtrace []byte, env *protocol.
 	if path == "" {
 		path = protocol.IngressChatCompletions
 	}
-	eng := d.engines.Select(protocol.RequestModel(path, env.ContentType, env.Payload))
+	model := protocol.RequestModel(path, env.ContentType, env.Payload)
+	// Queue telemetry: register the job's remaining-work estimate for the
+	// heartbeat (seeded from the model's observed generation size), and
+	// remove it on every exit path.
+	d.ledger.add(env.ReqID, int64(d.tokens.mean(model)))
+	defer d.ledger.remove(env.ReqID)
+	eng := d.engines.Select(model)
 	if eng == nil {
 		d.sendFrame(backtrace, env.ReqID, &protocol.Frame{Type: protocol.FrameTypeError, Payload: []byte("no engine configured")})
 		return
@@ -392,6 +415,7 @@ func (d *Daemon) handleJob(ctx context.Context, backtrace []byte, env *protocol.
 		return
 	}
 	defer body.Close()
+	var usageBuf []byte
 	buf := make([]byte, 4096)
 	for {
 		n, rerr := body.Read(buf)
@@ -399,15 +423,48 @@ func (d *Daemon) handleJob(ctx context.Context, backtrace []byte, env *protocol.
 			chunk := make([]byte, n)
 			copy(chunk, buf[:n])
 			d.sendFrame(backtrace, env.ReqID, &protocol.Frame{Type: protocol.FrameTypeChunk, Payload: chunk})
+			// Queue telemetry: each forwarded SSE data event is roughly one
+			// generated token on llama.cpp-family engines, so the remaining
+			// estimate tracks progress. Usage-carrying chunks are retained
+			// (capped) so the job can update the model's generation-size
+			// average on completion.
+			if events := bytes.Count(chunk, []byte("data:")); events > 0 {
+				d.ledger.consume(env.ReqID, int64(events))
+			}
+			if len(usageBuf) < usageBufCap && bytes.Contains(chunk, usageMarker) {
+				usageBuf = append(usageBuf, chunk...)
+				if len(usageBuf) > usageBufCap {
+					usageBuf = usageBuf[:usageBufCap]
+				}
+			}
 		}
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) {
 				d.sendFrame(backtrace, env.ReqID, &protocol.Frame{Type: protocol.FrameTypeEOF})
+				d.observeUsage(model, usageBuf)
 			} else {
 				d.sendFrame(backtrace, env.ReqID, &protocol.Frame{Type: protocol.FrameTypeError, Payload: []byte(rerr.Error())})
 			}
 			return
 		}
+	}
+}
+
+// observeUsage feeds the per-model completion-token average from the
+// usage-carrying response tail the proxy loop retained. Best-effort by
+// design: streamed chat responses (the router injects include_usage) and
+// small buffered JSON bodies carry usage reliably; a usage object split
+// across reads or a truncated tail records nothing.
+func (d *Daemon) observeUsage(model string, tail []byte) {
+	if model == "" || len(tail) == 0 {
+		return
+	}
+	if _, meta, found := protocol.HarvestSSE(tail, false); found {
+		d.tokens.observe(model, meta.Usage.CompletionTokens)
+		return
+	}
+	if meta := protocol.ParseResponseMeta(tail); meta.HasUsage {
+		d.tokens.observe(model, meta.Usage.CompletionTokens)
 	}
 }
 

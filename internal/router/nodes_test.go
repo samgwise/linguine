@@ -22,8 +22,8 @@ func newTestRegistry(t *testing.T, staleAfter time.Duration) *nodeRegistry {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	// Fake clock: staleness windows are walked with Advance, not sleeps.
-	// The scorer's cost defaults apply (0 = package default duration).
-	return newNodeRegistryWithClock(clockwork.NewFakeClock(), staleAfter, s.DB(), 0)
+	// The scorer's cost defaults apply (0 = package defaults).
+	return newNodeRegistryWithClock(clockwork.NewFakeClock(), staleAfter, s.DB(), 0, 0)
 }
 
 // insertEnrollmentToken inserts a node_enrollment_tokens row so the
@@ -217,20 +217,22 @@ func TestSelectNodeForModelPicksServingNode(t *testing.T) {
 	if !ok {
 		t.Fatal("expected a node, got none")
 	}
-	if got.id != "whisper-node" {
-		t.Errorf("selected: got %q want whisper-node (only serving node)", got.id)
+	if got.node.id != "whisper-node" {
+		t.Errorf("selected: got %q want whisper-node (only serving node)", got.node.id)
 	}
 }
 
-func TestSelectNodeForModelFewestAmongServing(t *testing.T) {
+// TestSelectNodeForModelLessQueuedWins: two resident nodes are priced by
+// their queued generation work — the node with less outstanding work wins.
+func TestSelectNodeForModelLessQueuedWins(t *testing.T) {
 	r := newTestRegistry(t, time.Minute)
 	now := time.Now()
 	r.upsert(&nodeEntry{
-		id: "gpu-a", pipe: 1, activeRequests: 4, lastSeen: now,
+		id: "gpu-a", pipe: 1, queuedTokens: 5000, lastSeen: now,
 		catalog: []protocol.CatalogEntry{{Name: "llama-3.1-8b", Provider: "ollama"}},
 	})
 	r.upsert(&nodeEntry{
-		id: "gpu-b", pipe: 2, activeRequests: 1, lastSeen: now,
+		id: "gpu-b", pipe: 2, queuedTokens: 1000, lastSeen: now,
 		catalog: []protocol.CatalogEntry{{Name: "llama-3.1-8b", Provider: "ollama"}},
 	})
 
@@ -238,8 +240,8 @@ func TestSelectNodeForModelFewestAmongServing(t *testing.T) {
 	if !ok {
 		t.Fatal("expected a node, got none")
 	}
-	if got.id != "gpu-b" {
-		t.Errorf("selected: got %q want gpu-b (fewest among serving)", got.id)
+	if got.node.id != "gpu-b" {
+		t.Errorf("selected: got %q want gpu-b (less queued work among serving)", got.node.id)
 	}
 }
 
@@ -295,8 +297,8 @@ func TestSelectNodeForModelEmptyFallsBackToLeastConnections(t *testing.T) {
 	if !ok {
 		t.Fatal("expected a node, got none")
 	}
-	if got.id != "idle" {
-		t.Errorf("selected: got %q want idle (untargeted falls back to least connections)", got.id)
+	if got.node.id != "idle" {
+		t.Errorf("selected: got %q want idle (untargeted falls back to least connections)", got.node.id)
 	}
 }
 

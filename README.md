@@ -169,10 +169,12 @@ session_secret_path = "linguine-admin.key"
 trust_proxy = false                  # true when behind a local reverse proxy
 
 [scheduling]
-default_request_duration = "30s"     # assumed per-request service time for
-                                     # models with no measured history; the
-                                     # measured averages take over as requests
+default_tps = 35.0                   # assumed generation rate (tok/s) for a
+                                     # node+model with no measured history;
+                                     # measured rates take over as requests
                                      # complete
+vram_penalty = "2s"                  # score penalty at full VRAM shortfall
+                                     # (scaled by how much the node is short)
 ```
 
 When the dashboard sits behind a reverse proxy, set `admin.trust_proxy = true`
@@ -360,7 +362,8 @@ conflicts_with = ["big-moe"]                         # must not run at the same 
 # exclusive = true                                   # conflict with every other resource on this worker
 # swap_penalty_override = "45s"                      # operator-fixed cold-start cost for the scheduler;
                                                      # omit to let the worker's measured average decide
-vram_mb = 8192                                       # declared hardware (advisory, shown to the scheduler)
+vram_mb = 8192                                       # declared hardware (advisory): drives the scheduler's
+                                                     # VRAM-headroom preference, never enforced
 gpus = [1]
 
 [[resources.engines]]
@@ -616,15 +619,17 @@ linguine vendors a patched ws transport that honours them.)
 
 Repeat steps 3 and 5 for each GPU machine with a unique `node_id` and its
 own enrollment token. Selection is cost-aware: the router prices every node
-that can serve the requested model as expected queue wait (active requests
-times the model's measured average request duration) plus a swap penalty
-(the cold-start cost of activating it there — zero where it is already
-resident), and dispatches to the cheapest. A busy hot node therefore loses
-to an idle cold node once its queue wait exceeds the cold start, so adding
-workers scales throughput without config changes on the router. Swap
-costs are learned from real activations (the worker reports its average
-activation time); set `swap_penalty_override` on a `[[resources]]` entry to
-pin one manually. Untargeted requests fall back to least-connections.
+that can serve the requested model as expected queue wait (the worker's
+queued-token report over the node's measured generation rate) plus a swap
+penalty (the cold-start cost of activating it there — zero where it is
+already resident) plus a VRAM-headroom penalty, and dispatches to the
+cheapest. A busy hot node therefore loses to an idle cold node once its
+queue wait exceeds the cold start, so adding workers scales throughput
+without config changes on the router. Rates and swap costs are learned
+from real traffic (the router measures each node's tokens/second from the
+audit log; the worker reports its average activation time) — set
+`swap_penalty_override` on a `[[resources]]` entry to pin a swap cost
+manually. Untargeted requests fall back to least-connections.
 
 To retire a worker, stop the daemon and revoke its enrollment token:
 

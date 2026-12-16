@@ -60,7 +60,7 @@ func newTestServer(t *testing.T) (*Server, *sql.DB, string) {
 				{Name: "mistral-7b", Provider: "default"},
 			},
 			VRAMTotalMB: 24576,
-			VRAMFreeMB:  18200, ActiveRequests: 2, EstimatedTPS: 42.5,
+			VRAMFreeMB:  18200, ActiveRequests: 2, QueuedTokens: 1750,
 			LastHeartbeat: time.Now(),
 		}}
 	}

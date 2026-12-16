@@ -157,38 +157,49 @@ serves = ["m"]
 }
 
 func TestRouterSchedulingConfig(t *testing.T) {
-	// Default: a conservative assumed request duration for unmeasured models.
+	// Defaults: a conservative assumed throughput and a modest VRAM term.
 	cfg, err := LoadRouter("")
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if cfg.Scheduling.DefaultRequestDuration != Duration(30*time.Second) {
-		t.Errorf("default_request_duration default: got %v want 30s", cfg.Scheduling.DefaultRequestDuration)
+	if cfg.Scheduling.DefaultTPS != 35.0 {
+		t.Errorf("default_tps default: got %v want 35", cfg.Scheduling.DefaultTPS)
+	}
+	if cfg.Scheduling.VRAMPenalty != Duration(2*time.Second) {
+		t.Errorf("vram_penalty default: got %v want 2s", cfg.Scheduling.VRAMPenalty)
 	}
 	// TOML overrides, and the env beats TOML.
-	path := writeTOML(t, "router.toml", `scheduling.default_request_duration = "10s"`)
+	path := writeTOML(t, "router.toml", `
+scheduling.default_tps = 80.5
+scheduling.vram_penalty = "5s"
+`)
 	cfg, err = LoadRouter(path)
 	if err != nil {
 		t.Fatalf("load toml: %v", err)
 	}
-	if cfg.Scheduling.DefaultRequestDuration != Duration(10*time.Second) {
-		t.Errorf("toml default_request_duration: got %v want 10s", cfg.Scheduling.DefaultRequestDuration)
+	if cfg.Scheduling.DefaultTPS != 80.5 || cfg.Scheduling.VRAMPenalty != Duration(5*time.Second) {
+		t.Errorf("toml scheduling overrides: got tps=%v vram=%v", cfg.Scheduling.DefaultTPS, cfg.Scheduling.VRAMPenalty)
 	}
-	t.Setenv("LINGUINE_ROUTER_SCHEDULING_DEFAULT_REQUEST_DURATION", "5s")
+	t.Setenv("LINGUINE_ROUTER_SCHEDULING_DEFAULT_TPS", "50")
+	t.Setenv("LINGUINE_ROUTER_SCHEDULING_VRAM_PENALTY", "1s")
 	cfg, err = LoadRouter(path)
 	if err != nil {
 		t.Fatalf("load env: %v", err)
 	}
-	if cfg.Scheduling.DefaultRequestDuration != Duration(5*time.Second) {
-		t.Errorf("env default_request_duration should win: got %v", cfg.Scheduling.DefaultRequestDuration)
+	if cfg.Scheduling.DefaultTPS != 50 || cfg.Scheduling.VRAMPenalty != Duration(time.Second) {
+		t.Errorf("env scheduling should win: got tps=%v vram=%v", cfg.Scheduling.DefaultTPS, cfg.Scheduling.VRAMPenalty)
 	}
 }
 
-func TestRouterSchedulingRejectsNegativeDuration(t *testing.T) {
-	// A negative assumption is a misconfiguration, not a fast lane.
-	neg := writeTOML(t, "router.toml", `scheduling.default_request_duration = "-1s"`)
+func TestRouterSchedulingRejectsNegatives(t *testing.T) {
+	// Negative assumptions are misconfigurations, not fast lanes.
+	neg := writeTOML(t, "router.toml", `scheduling.default_tps = -1`)
 	if _, err := LoadRouter(neg); err == nil {
-		t.Error("expected validation error for a negative default_request_duration")
+		t.Error("expected validation error for a negative default_tps")
+	}
+	neg = writeTOML(t, "router.toml", `scheduling.vram_penalty = "-1s"`)
+	if _, err := LoadRouter(neg); err == nil {
+		t.Error("expected validation error for a negative vram_penalty")
 	}
 }
 

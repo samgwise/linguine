@@ -65,10 +65,13 @@ type Deps struct {
 	// CORSAllowedOrigins lists the browser origins allowed to call /v1
 	// cross-origin; empty allows all origins ("*"). See config.HTTPConfig.
 	CORSAllowedOrigins []string
-	// DefaultRequestDuration is the assumed per-request service time for a
-	// model with no measured history, feeding the cost-aware scorer's
-	// WaitTime term. 0 uses the default (defaultMeanRequestDuration).
-	DefaultRequestDuration time.Duration
+	// DefaultTPS is the assumed generation rate (tokens/second) for a
+	// node+model pair with no measured history, feeding the scorer's
+	// WaitTime term. 0 uses the default.
+	DefaultTPS float64
+	// VRAMPenalty is the full-shortfall score penalty for the scorer's VRAM
+	// term. 0 uses the default.
+	VRAMPenalty time.Duration
 	// Clock drives the node registry's staleness and claim expiry. Tests
 	// inject a clockwork.FakeClock and advance it; nil uses the real clock.
 	Clock clockwork.Clock
@@ -125,10 +128,6 @@ func New(deps Deps) *Server {
 	if bodyLimit == 0 {
 		bodyLimit = defaultBodyLimit
 	}
-	meanRequest := deps.DefaultRequestDuration
-	if meanRequest == 0 {
-		meanRequest = defaultMeanRequestDuration
-	}
 	app := fiber.New(fiber.Config{BodyLimit: bodyLimit})
 	s := &Server{
 		nng:               deps.NNG,
@@ -139,7 +138,7 @@ func New(deps Deps) *Server {
 		db:                deps.DB,
 		aliases:           deps.Aliases,
 		corsOrigins:       deps.CORSAllowedOrigins,
-		nodes:             newNodeRegistryWithClock(clk, stale, deps.DB, meanRequest),
+		nodes:             newNodeRegistryWithClock(clk, stale, deps.DB, deps.DefaultTPS, deps.VRAMPenalty),
 		app:               app,
 		httpListen:        deps.HTTPListen,
 		tls:               deps.TLS,
@@ -492,7 +491,7 @@ func (s *Server) handleHeartbeat(pipe mesh.PipeID, env *protocol.Envelope) {
 		vramTotalMB:         hb.VRAMTotalMB,
 		vramFreeMB:          hb.VRAMFreeMB,
 		activeRequests:      hb.ActiveRequests,
-		estimatedTPS:        hb.EstimatedTPS,
+		queuedTokens:        hb.QueuedTokens,
 		activeConversations: hb.ActiveConversations,
 		cachedTokens:        hb.CachedTokens,
 		pinnedSessions:      hb.PinnedSessions,
@@ -540,7 +539,7 @@ func (s *Server) handleIngress(path string) func(fiber.Ctx) error {
 			model = target
 			body = protocol.RewriteModel(body, target)
 		}
-		node, ok := s.nodes.selectNodeForModel(model)
+		decision, ok := s.nodes.selectNodeForModel(model)
 		if !ok {
 			// A targeted request that no node claims gets a specific message so
 			// clients can tell a missing model apart from an empty fleet.
@@ -557,6 +556,7 @@ func (s *Server) handleIngress(path string) func(fiber.Ctx) error {
 			}, fiber.StatusServiceUnavailable, message)
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": fiber.Map{"message": message}})
 		}
+		node := decision.node
 		reqID := uuid.NewString()
 		ch := make(chan *protocol.Frame, sessionBufferSize)
 		s.sessions.Store(reqID, ch)
@@ -589,10 +589,11 @@ func (s *Server) handleIngress(path string) func(fiber.Ctx) error {
 			// nodes), and the response's echoed model — applied later — is the
 			// ground truth. The node's advertised active model is a heartbeat
 			// label: stale and meaningless for nodes serving several models.
-			modelServed:    model,
-			start:          time.Now(),
-			streamed:       streamed,
-			dropUsageChunk: dropUsageChunk,
+			modelServed:     model,
+			start:           time.Now(),
+			streamed:        streamed,
+			dropUsageChunk:  dropUsageChunk,
+			wasModelSwapped: decision.needsSwap,
 		}
 		if ac.streamed {
 			return s.streamResponse(c, reqID, node, ch, ac)
@@ -741,7 +742,10 @@ type auditContext struct {
 	// client stream when the router injected the include_usage request the
 	// client never made. When the client asked for usage itself, the chunk
 	// passes through and is still harvested for the audit.
-	dropUsageChunk   bool
+	dropUsageChunk bool
+	// wasModelSwapped records the scorer's decision at dispatch: the chosen
+	// node did not have the model resident and would need to activate it.
+	wasModelSwapped  bool
 	promptTokens     int
 	completionTokens int
 	ttftMs           int
@@ -750,16 +754,21 @@ type auditContext struct {
 // recordAudit writes the request's audit row. errorMessage is empty for
 // successful requests and otherwise the exact reason the client received,
 // so the dashboard's audit row always explains its own status. Successful
-// completions also feed the scorer's per-model duration average — the
-// WaitTime term's service-time estimate.
+// completions also feed the scorer's measured per-node throughput — the
+// WaitTime term's divisor.
 func (s *Server) recordAudit(ac auditContext, status int, errorMessage string) {
 	served := ac.modelServed
 	if served == "" {
 		served = ac.modelReq
 	}
 	durationMs := int(time.Since(ac.start).Milliseconds())
-	if served != "" && status >= 200 && status < 300 {
-		s.nodes.durations.observe(served, durationMs)
+	// Generation-active time ≈ total duration minus time to first token
+	// (which covers queueing and prompt processing); completion tokens over
+	// it is the node's generation rate for this model.
+	if status >= 200 && status < 300 && ac.completionTokens > 0 && ac.ttftMs > 0 {
+		if genMs := durationMs - ac.ttftMs; genMs > 0 {
+			s.nodes.stats.observeTPS(ac.nodeID, served, float64(ac.completionTokens)/float64(genMs)*1000)
+		}
 	}
 	if s.audit == nil {
 		return
@@ -776,6 +785,7 @@ func (s *Server) recordAudit(ac auditContext, status int, errorMessage string) {
 		TTFTMs:           ac.ttftMs,
 		TotalDurationMs:  durationMs,
 		WasStreamed:      ac.streamed,
+		WasModelSwapped:  ac.wasModelSwapped,
 		StatusCode:       status,
 	})
 }

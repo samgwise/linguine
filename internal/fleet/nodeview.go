@@ -52,6 +52,12 @@ type NodeView struct {
 	VRAMTotalMB    uint64
 	VRAMFreeMB     uint64
 	ActiveRequests int
-	EstimatedTPS   float64
-	LastHeartbeat  time.Time
+	// QueuedTokens is the worker's outstanding generation-work estimate —
+	// the raw material of the scheduler's WaitTime term.
+	QueuedTokens int
+	// MeasuredTPS is the node's average measured generation rate (tokens per
+	// second across the models it has served), computed by the router from
+	// the audit log. Zero until the first measured completion.
+	MeasuredTPS   float64
+	LastHeartbeat time.Time
 }

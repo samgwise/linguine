@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/samgw/linguine/internal/audit"
 	"github.com/samgw/linguine/internal/catalog"
 	"github.com/samgw/linguine/internal/engine"
 	"github.com/samgw/linguine/internal/mesh"
@@ -169,22 +170,22 @@ func TestSelectNodeForModelPrefersHotOverCold(t *testing.T) {
 		resources: []protocol.ResourceEntry{{Name: "cold", State: "cold", Models: []string{"big-moe"}}},
 	})
 	got, ok := r.selectNodeForModel("big-moe")
-	if !ok || got.id != "node-hot" {
+	if !ok || got.node.id != "node-hot" {
 		t.Errorf("selected: got %v/%v want node-hot (idle resident beats idle cold)", got, ok)
 	}
-	// A lightly-loaded resident node still beats a cold start once the
-	// model's measured service time is cheaper than the swap: three queued
-	// requests x 2 s measured = 6 s of wait, under the cold node's 15 s
-	// default swap estimate.
-	r.durations.observe("big-moe", int((2 * time.Second).Milliseconds()))
+	// A lightly-loaded resident node still beats a cold start while its
+	// queued work is cheap: 900 tokens of queue at the node's measured
+	// 100 tok/s = 9 s of wait, under the cold node's 15 s default swap
+	// estimate.
+	r.stats.observeTPS("node-hot", "big-moe", 100)
 	r.upsert(&nodeEntry{
-		id: "node-hot", pipe: 1, activeRequests: 3, lastSeen: now,
+		id: "node-hot", pipe: 1, activeRequests: 1, queuedTokens: 900, lastSeen: now,
 		catalog:   []protocol.CatalogEntry{{Name: "big-moe", Provider: "moe"}},
 		resources: []protocol.ResourceEntry{{Name: "hot", State: "ready", Models: []string{"big-moe"}}},
 	})
 	got, ok = r.selectNodeForModel("big-moe")
-	if !ok || got.id != "node-hot" {
-		t.Errorf("selected: got %v/%v want node-hot (6 s wait beats the 15 s swap)", got, ok)
+	if !ok || got.node.id != "node-hot" {
+		t.Errorf("selected: got %v/%v want node-hot (9 s wait beats the 15 s swap)", got, ok)
 	}
 }
 
@@ -195,7 +196,7 @@ func TestSelectNodeForModelBusyHotLosesToIdleCold(t *testing.T) {
 	r := newTestRegistry(t, time.Minute)
 	now := r.clk.Now()
 	r.upsert(&nodeEntry{
-		id: "node-hot", pipe: 1, activeRequests: 5, lastSeen: now,
+		id: "node-hot", pipe: 1, activeRequests: 5, queuedTokens: 3000, lastSeen: now,
 		catalog:   []protocol.CatalogEntry{{Name: "big-moe", Provider: "moe"}},
 		resources: []protocol.ResourceEntry{{Name: "hot", State: "ready", Models: []string{"big-moe"}}},
 	})
@@ -203,12 +204,12 @@ func TestSelectNodeForModelBusyHotLosesToIdleCold(t *testing.T) {
 		id: "node-cold", pipe: 2, activeRequests: 0, lastSeen: now,
 		resources: []protocol.ResourceEntry{{Name: "cold", State: "cold", Models: []string{"big-moe"}}},
 	})
-	// Five queued requests x 10 s measured service = 50 s of wait, well
-	// past the cold node's 15 s default swap estimate.
-	r.durations.observe("big-moe", int((10 * time.Second).Milliseconds()))
+	// 3000 queued tokens at the node's measured 100 tok/s = 30 s of wait,
+	// well past the cold node's 15 s default swap estimate.
+	r.stats.observeTPS("node-hot", "big-moe", 100)
 	got, ok := r.selectNodeForModel("big-moe")
-	if !ok || got.id != "node-cold" {
-		t.Errorf("selected: got %v/%v want node-cold (50 s queue wait exceeds the 15 s swap)", got, ok)
+	if !ok || got.node.id != "node-cold" {
+		t.Errorf("selected: got %v/%v want node-cold (30 s queue wait exceeds the 15 s swap)", got, ok)
 	}
 }
 
@@ -222,7 +223,7 @@ func TestSelectNodeForModelColdFallback(t *testing.T) {
 		},
 	})
 	got, ok := r.selectNodeForModel("whisper-large-v3")
-	if !ok || got.id != "node-cold" {
+	if !ok || got.node.id != "node-cold" {
 		t.Errorf("selected: got %v/%v want node-cold (cold tier)", got, ok)
 	}
 	// An idle node whose activation is already under way joins that
@@ -235,21 +236,21 @@ func TestSelectNodeForModelColdFallback(t *testing.T) {
 		},
 	})
 	got, ok = r.selectNodeForModel("whisper-large-v3")
-	if !ok || got.id != "node-starting" {
+	if !ok || got.node.id != "node-starting" {
 		t.Errorf("selected: got %v/%v want node-starting (5 s remaining beats the 15 s swap)", got, ok)
 	}
 	// But joining is only cheaper while the queue behind the activation is
-	// short: one queued request x 30 s assumed service time past the
-	// remaining swap, and the fresh cold start (15 s) wins instead.
+	// short: 700 queued tokens at the default 35 tok/s ≈ 20 s of wait past
+	// the remaining swap, and the fresh cold start (15 s) wins instead.
 	r.upsert(&nodeEntry{
-		id: "node-starting", pipe: 2, activeRequests: 1, lastSeen: now,
+		id: "node-starting", pipe: 2, activeRequests: 1, queuedTokens: 700, lastSeen: now,
 		resources: []protocol.ResourceEntry{
 			{Name: "whisper", State: "starting", Models: []string{"whisper-large-v3"}, AvgActivationMs: 10000},
 		},
 	})
 	got, ok = r.selectNodeForModel("whisper-large-v3")
-	if !ok || got.id != "node-cold" {
-		t.Errorf("selected: got %v/%v want node-cold (35 s to join exceeds the 15 s fresh swap)", got, ok)
+	if !ok || got.node.id != "node-cold" {
+		t.Errorf("selected: got %v/%v want node-cold (~25 s to join exceeds the 15 s fresh swap)", got, ok)
 	}
 }
 
@@ -365,6 +366,38 @@ func TestE2EBusyHotLosesToIdleCold(t *testing.T) {
 	r1 := <-first
 	if r1.status != 200 || !strings.Contains(r1.body, "node-hot") {
 		t.Errorf("first request: got %d %q, want 200 served by node-hot", r1.status, r1.body)
+	}
+
+	// The audit records the swap decision: request 2 landed on a node that
+	// needed to activate the model, request 1 did not. The async writer
+	// flushes every 500 ms.
+	auditDeadline := time.Now().Add(5 * time.Second)
+	var swapped, resident *audit.Entry
+	for time.Now().Before(auditDeadline) && (swapped == nil || resident == nil) {
+		entries, err := h.server.AuditRepo().Recent(context.Background(), 10, "")
+		if err != nil {
+			t.Fatalf("audit recent: %v", err)
+		}
+		for i := range entries {
+			switch {
+			case entries[i].NodeID == "node-cold" && entries[i].StatusCode == 200:
+				swapped = &entries[i]
+			case entries[i].NodeID == "node-hot" && entries[i].StatusCode == 200:
+				resident = &entries[i]
+			}
+		}
+		if swapped == nil || resident == nil {
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	if swapped == nil || resident == nil {
+		t.Fatal("audit rows for both requests never flushed")
+	}
+	if !swapped.WasModelSwapped {
+		t.Error("cold-node request should be recorded as a model swap")
+	}
+	if resident.WasModelSwapped {
+		t.Error("hot-node request should not be recorded as a model swap")
 	}
 }
 

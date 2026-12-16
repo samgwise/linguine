@@ -16,7 +16,7 @@ func TestHeartbeatJSONRoundTrip(t *testing.T) {
 		VRAMTotalMB:     24576,
 		VRAMFreeMB:      18200,
 		ActiveRequests:  2,
-		EstimatedTPS:    42.5,
+		QueuedTokens:    1750,
 	}
 	data, err := json.Marshal(hb)
 	if err != nil {
@@ -46,8 +46,8 @@ func TestHeartbeatJSONRoundTrip(t *testing.T) {
 	if got.ActiveRequests != hb.ActiveRequests {
 		t.Errorf("active_requests: got %d want %d", got.ActiveRequests, hb.ActiveRequests)
 	}
-	if got.EstimatedTPS != hb.EstimatedTPS {
-		t.Errorf("estimated_tps: got %v want %v", got.EstimatedTPS, hb.EstimatedTPS)
+	if got.QueuedTokens != hb.QueuedTokens {
+		t.Errorf("queued_tokens: got %d want %d", got.QueuedTokens, hb.QueuedTokens)
 	}
 }
 

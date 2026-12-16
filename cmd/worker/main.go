@@ -147,6 +147,7 @@ func main() {
 			BackoffMax:          rc.BackoffMax.D(),
 			Warm:                rc.Warm,
 			SwapPenaltyOverride: rc.SwapPenaltyOverride.D(),
+			VRAMMB:              rc.VRAMMB,
 		}); err != nil {
 			log.Fatalf("register resource %s: %v", rc.Name, err)
 		}

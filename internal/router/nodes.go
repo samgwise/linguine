@@ -3,6 +3,7 @@ package router
 import (
 	"database/sql"
 	"fmt"
+	"log"
 	"slices"
 	"sync"
 	"time"
@@ -36,7 +37,7 @@ type nodeEntry struct {
 	vramTotalMB         uint64
 	vramFreeMB          uint64
 	activeRequests      int
-	estimatedTPS        float64
+	queuedTokens        int      // the worker's outstanding generation-work estimate
 	activeConversations int      // Phase 2: zero in 1a
 	cachedTokens        int      // Phase 2: zero in 1a
 	pinnedSessions      []string // Phase 2: nil in 1a
@@ -66,8 +67,8 @@ const (
 // nodeRegistry tracks online workers by node id and NNG pipe, plus a
 // side-table of unauthenticated connection attempts (claims). Model-targeted
 // selection is the §3 cost-aware scorer (minimum estimated cost: queue wait
-// plus swap penalty, tie-break by insertion order); untargeted requests fall
-// back to plain least-connections.
+// plus swap and VRAM penalties, tie-break by insertion order); untargeted
+// requests fall back to plain least-connections.
 type nodeRegistry struct {
 	mu         sync.Mutex
 	byID       map[string]*nodeEntry
@@ -76,9 +77,12 @@ type nodeRegistry struct {
 	claims     map[string]*claimEntry
 	staleAfter time.Duration
 	db         *sql.DB
-	// durations is the per-model request-duration memory feeding the
-	// scorer's WaitTime term (successful completions, EMA-smoothed).
-	durations *modelDurations
+	// stats is the measured per-node+model throughput feeding the scorer's
+	// WaitTime term (successful completions, EMA-smoothed).
+	stats *modelStats
+	// vramPenalty is the full-shortfall score penalty for the scorer's VRAM
+	// term (from configuration).
+	vramPenalty time.Duration
 	// clk drives every staleness and expiry comparison: heartbeat freshness,
 	// claim expiry, the offline sweeper, and model listing. Tests inject a
 	// clockwork.FakeClock and advance it, so staleness transitions are
@@ -88,18 +92,22 @@ type nodeRegistry struct {
 
 // newNodeRegistryWithClock builds the registry on the given clock — the real
 // clock in production, a clockwork.FakeClock in tests (advanced to walk
-// staleness windows deterministically). defaultRequestDur is the assumed
-// per-request service time for models with no measured history (0 applies
-// the package default).
-func newNodeRegistryWithClock(clk clockwork.Clock, staleAfter time.Duration, db *sql.DB, defaultRequestDur time.Duration) *nodeRegistry {
+// staleness windows deterministically). defaultTps is the assumed generation
+// rate for node+model pairs with no measurements and vramPenalty the
+// full-shortfall VRAM penalty (0 applies the package defaults).
+func newNodeRegistryWithClock(clk clockwork.Clock, staleAfter time.Duration, db *sql.DB, defaultTps float64, vramPenalty time.Duration) *nodeRegistry {
+	if vramPenalty == 0 {
+		vramPenalty = 2 * time.Second
+	}
 	return &nodeRegistry{
-		byID:       make(map[string]*nodeEntry),
-		byPipe:     make(map[mesh.PipeID]*nodeEntry),
-		claims:     make(map[string]*claimEntry),
-		staleAfter: staleAfter,
-		db:         db,
-		durations:  newModelDurations(float64(defaultRequestDur.Milliseconds())),
-		clk:        clk,
+		byID:        make(map[string]*nodeEntry),
+		byPipe:      make(map[mesh.PipeID]*nodeEntry),
+		claims:      make(map[string]*claimEntry),
+		staleAfter:  staleAfter,
+		db:          db,
+		stats:       newModelStats(defaultTps),
+		vramPenalty: vramPenalty,
+		clk:         clk,
 	}
 }
 
@@ -365,41 +373,44 @@ func resourceStateActivatable(state string) bool {
 	return state == "cold" || state == "starting"
 }
 
-// selectNodeForModel returns the node to serve the requested model using
-// the §3 cost-aware scorer: every online node that can serve the model —
-// resident in its hot catalog, or claimed by a demand-activatable resource —
-// is priced as queue wait (active requests × the model's average request
-// duration) plus swap penalty (the activation cost of the cheapest claiming
-// resource; zero when resident), and the cheapest wins, tie-broken by
-// insertion order. The throttling-avoidance rule falls out of the arithmetic:
-// a busy hot node loses to an idle cold node once its queue wait exceeds the
-// cold start. An empty model means the request is untargeted and falls back
-// to plain least-connections selection. Returns false when no online node
-// can serve the model.
-func (r *nodeRegistry) selectNodeForModel(model string) (*nodeEntry, bool) {
+// selectNodeForModel prices the request with the §3 cost-aware scorer:
+// every online node that can serve the model — resident in its hot catalog,
+// or claimed by a demand-activatable resource — is scored as queue wait
+// (the worker's queued-token estimate over the node's measured throughput)
+// plus swap penalty (the activation cost of the cheapest claiming resource;
+// zero when resident) plus the VRAM-shortfall penalty, and the cheapest
+// wins, tie-broken by insertion order. The throttling-avoidance rule falls
+// out of the arithmetic: a busy hot node loses to an idle cold node once its
+// queue wait exceeds the cold start. Swap decisions are logged with the
+// winning breakdown so tuning is evidence-based. An empty model means the
+// request is untargeted and falls back to plain least-connections selection.
+// Returns false when no online node can serve the model.
+func (r *nodeRegistry) selectNodeForModel(model string) (dispatchDecision, bool) {
 	if model == "" {
-		return r.selectLeastConnections()
+		e, ok := r.selectLeastConnections()
+		return dispatchDecision{node: e}, ok
 	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	now := r.clk.Now()
-	meanMs := r.durations.meanMs(model)
-	var best *nodeEntry
-	var bestCost float64
+	var best dispatchDecision
 	for _, id := range r.order {
 		e := r.byID[id]
 		if now.Sub(e.lastSeen) > r.staleAfter {
 			continue
 		}
-		cost, ok := nodeCostMs(e, model, meanMs)
+		cost, breakdown, ok := nodeCost(e, model, r.stats, r.vramPenalty)
 		if !ok {
 			continue
 		}
-		if best == nil || cost < bestCost {
-			best, bestCost = e, cost
+		if best.node == nil || cost < best.scoreMs {
+			best = dispatchDecision{node: e, needsSwap: !nodeServes(e.catalog, model), scoreMs: cost, breakdown: breakdown}
 		}
 	}
-	return best, best != nil
+	r.mu.Unlock()
+	if best.node != nil && best.needsSwap {
+		log.Printf("[router] swap: model %q -> node %s (score %s)", model, best.node.id, best.breakdown)
+	}
+	return best, best.node != nil
 }
 
 // nodeServes reports whether the node's advertised catalog claims the model.
@@ -484,7 +495,8 @@ func (s *Server) NodesSnapshot() []fleet.NodeView {
 			VRAMTotalMB:     e.vramTotalMB,
 			VRAMFreeMB:      e.vramFreeMB,
 			ActiveRequests:  e.activeRequests,
-			EstimatedTPS:    e.estimatedTPS,
+			QueuedTokens:    e.queuedTokens,
+			MeasuredTPS:     s.nodes.stats.meanTPS(e.id),
 			LastHeartbeat:   e.lastSeen,
 		})
 	}

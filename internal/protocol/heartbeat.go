@@ -51,6 +51,10 @@ type ResourceEntry struct {
 	Models   []string `json:"models,omitempty"`
 	Detail   string   `json:"detail,omitempty"`
 	Warm     bool     `json:"warm,omitempty"`
+	// VRAMMB is the resource's declared hardware requirement (vram_mb in
+	// the worker config): the scheduler's VRAM-penalty term compares it
+	// against the node's free VRAM. Advisory — never enforced.
+	VRAMMB uint64 `json:"vram_mb,omitempty"`
 	// Lifecycle counters since worker start, for the dashboard.
 	Activations      int   `json:"activations,omitempty"`
 	Evictions        int   `json:"evictions,omitempty"`
@@ -71,24 +75,27 @@ type ResourceEntry struct {
 // load. The router verifies the EnrollmentToken (PASETO v4) and records the
 // node along with the NNG pipe id it arrived on.
 //
-// Telemetry fields (Catalog, VRAM, ActiveRequests, EstimatedTPS) are populated
-// from Phase 1a. The KV-cache fields (ActiveConversations, CachedTokens,
-// PinnedSessions) are carried from Phase 1a but stay zero/nil until Phase 2
-// session affinity activates them.
+// Telemetry fields (Catalog, VRAM, ActiveRequests, QueuedTokens) are
+// populated from Phase 1a/1b. The KV-cache fields (ActiveConversations,
+// CachedTokens, PinnedSessions) are carried from Phase 1a but stay zero/nil
+// until Phase 2 session affinity activates them.
 type Heartbeat struct {
-	NodeID              string          `json:"node_id"`
-	EnrollmentToken     string          `json:"enrollment_token"`
-	ConnectionState     string          `json:"connection_state,omitempty"`
-	ActiveModel         string          `json:"active_model,omitempty"`
-	Catalog             []CatalogEntry  `json:"catalog,omitempty"`
-	Resources           []ResourceEntry `json:"resources,omitempty"`
-	VRAMTotalMB         uint64          `json:"vram_total_mb,omitempty"`
-	VRAMFreeMB          uint64          `json:"vram_free_mb,omitempty"`
-	ActiveRequests      int             `json:"active_requests,omitempty"`
-	EstimatedTPS        float64         `json:"estimated_tps,omitempty"`
-	ActiveConversations int             `json:"active_conversations,omitempty"` // Phase 2: zero in 1a
-	CachedTokens        int             `json:"cached_tokens,omitempty"`        // Phase 2: zero in 1a
-	PinnedSessions      []string        `json:"pinned_sessions,omitempty"`      // Phase 2: nil in 1a
+	NodeID          string          `json:"node_id"`
+	EnrollmentToken string          `json:"enrollment_token"`
+	ConnectionState string          `json:"connection_state,omitempty"`
+	ActiveModel     string          `json:"active_model,omitempty"`
+	Catalog         []CatalogEntry  `json:"catalog,omitempty"`
+	Resources       []ResourceEntry `json:"resources,omitempty"`
+	VRAMTotalMB     uint64          `json:"vram_total_mb,omitempty"`
+	VRAMFreeMB      uint64          `json:"vram_free_mb,omitempty"`
+	ActiveRequests  int             `json:"active_requests,omitempty"`
+	// QueuedTokens is the worker's estimate of outstanding generation work:
+	// the sum of in-flight dispatches' remaining-token estimates. The
+	// scheduler's WaitTime term divides it by the node's measured throughput.
+	QueuedTokens        int      `json:"queued_tokens,omitempty"`
+	ActiveConversations int      `json:"active_conversations,omitempty"` // Phase 2: zero in 1a
+	CachedTokens        int      `json:"cached_tokens,omitempty"`        // Phase 2: zero in 1a
+	PinnedSessions      []string `json:"pinned_sessions,omitempty"`      // Phase 2: nil in 1a
 }
 
 // HeartbeatAck is the router's reply to a heartbeat, sent on the same pipe the

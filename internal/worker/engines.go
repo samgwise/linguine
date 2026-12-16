@@ -131,6 +131,7 @@ func (r *EngineRegistry) ResourceEntries() []protocol.ResourceEntry {
 			Models:                e.Models,
 			Detail:                e.Detail,
 			Warm:                  e.Warm,
+			VRAMMB:                e.VRAMMB,
 			Activations:           e.Activations,
 			Evictions:             e.Evictions,
 			Preemptions:           e.Preemptions,

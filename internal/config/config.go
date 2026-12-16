@@ -123,7 +123,8 @@ func defaultRouterConfig() *RouterConfig {
 			PruneInterval: Duration(1 * time.Hour),
 		},
 		Scheduling: SchedulingConfig{
-			DefaultRequestDuration: Duration(30 * time.Second),
+			DefaultTPS:  35.0,
+			VRAMPenalty: Duration(2 * time.Second),
 		},
 	}
 }
@@ -151,8 +152,11 @@ func (c *RouterConfig) Validate() error {
 	if c.Audit.PruneInterval < 0 {
 		return errors.New("config: audit.prune_interval must not be negative")
 	}
-	if c.Scheduling.DefaultRequestDuration < 0 {
-		return errors.New("config: scheduling.default_request_duration must not be negative")
+	if c.Scheduling.DefaultTPS < 0 {
+		return errors.New("config: scheduling.default_tps must not be negative")
+	}
+	if c.Scheduling.VRAMPenalty < 0 {
+		return errors.New("config: scheduling.vram_penalty must not be negative")
 	}
 	if c.HTTP.TLS.Enabled {
 		if c.HTTP.TLS.CertFile == "" || c.HTTP.TLS.KeyFile == "" {
@@ -208,7 +212,8 @@ func applyRouterEnv(c *RouterConfig) {
 	envBool("LINGUINE_ROUTER_ADMIN_TRUST_PROXY", &c.Admin.TrustProxy)
 	envInt("LINGUINE_ROUTER_AUDIT_RETENTION_DAYS", &c.Audit.RetentionDays)
 	envDuration("LINGUINE_ROUTER_AUDIT_PRUNE_INTERVAL", &c.Audit.PruneInterval)
-	envDuration("LINGUINE_ROUTER_SCHEDULING_DEFAULT_REQUEST_DURATION", &c.Scheduling.DefaultRequestDuration)
+	envFloat("LINGUINE_ROUTER_SCHEDULING_DEFAULT_TPS", &c.Scheduling.DefaultTPS)
+	envDuration("LINGUINE_ROUTER_SCHEDULING_VRAM_PENALTY", &c.Scheduling.VRAMPenalty)
 }
 
 // WorkerRouterConfig is the worker's view of the central router.
@@ -368,12 +373,16 @@ type WorkerResourceConfig struct {
 
 // SchedulingConfig tunes the router's cost-aware request scheduling.
 type SchedulingConfig struct {
-	// DefaultRequestDuration is the per-request service time the scheduler
-	// assumes for a model with no measured history (fresh boot, first
-	// request). The conservative default keeps unknown models looking
-	// expensive, so routing starts close to the resident-first behaviour
-	// and relaxes onto the measured averages as the audit accumulates.
-	DefaultRequestDuration Duration `toml:"default_request_duration"`
+	// DefaultTPS is the generation throughput (tokens per second) assumed
+	// for a node+model pair with no measured history. Measured averages
+	// take over as requests complete; the conservative default makes an
+	// unproven node look slow rather than fast when it has queued work.
+	DefaultTPS float64 `toml:"default_tps"`
+	// VRAMPenalty is the score penalty a node pays, at full shortfall, when
+	// its free VRAM does not fit a model's declared vram_mb — scaled by the
+	// shortfall ratio, so a node with headroom pays nothing and the term
+	// only separates otherwise-close candidates. Zero disables the term.
+	VRAMPenalty Duration `toml:"vram_penalty"`
 }
 
 // WorkerConfig is the worker daemon's configuration.
@@ -725,6 +734,19 @@ func envBool(key string, dst *bool) {
 		return
 	}
 	*dst = b
+}
+
+func envFloat(key string, dst *float64) {
+	v, ok := os.LookupEnv(key)
+	if !ok {
+		return
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		log.Printf("config: WARNING: %s=%q is not a valid number; ignoring", key, v)
+		return
+	}
+	*dst = f
 }
 
 func envInt(key string, dst *int) {
