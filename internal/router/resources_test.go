@@ -369,36 +369,39 @@ func TestE2EBusyHotLosesToIdleCold(t *testing.T) {
 	}
 
 	// The audit records the swap decision: request 2 landed on a node that
-	// needed to activate the model, request 1 did not. The async writer
-	// flushes every 500 ms.
-	auditDeadline := time.Now().Add(5 * time.Second)
-	var swapped, resident *audit.Entry
-	for time.Now().Before(auditDeadline) && (swapped == nil || resident == nil) {
-		entries, err := h.server.AuditRepo().Recent(context.Background(), 10, "")
-		if err != nil {
-			t.Fatalf("audit recent: %v", err)
-		}
-		for i := range entries {
-			switch {
-			case entries[i].NodeID == "node-cold" && entries[i].StatusCode == 200:
-				swapped = &entries[i]
-			case entries[i].NodeID == "node-hot" && entries[i].StatusCode == 200:
-				resident = &entries[i]
-			}
-		}
-		if swapped == nil || resident == nil {
-			time.Sleep(50 * time.Millisecond)
-		}
-	}
-	if swapped == nil || resident == nil {
-		t.Fatal("audit rows for both requests never flushed")
-	}
+	// needed to activate the model, request 1 did not.
+	swapped := waitForAuditRow(t, h, "node-cold")
+	resident := waitForAuditRow(t, h, "node-hot")
 	if !swapped.WasModelSwapped {
 		t.Error("cold-node request should be recorded as a model swap")
 	}
 	if resident.WasModelSwapped {
 		t.Error("hot-node request should not be recorded as a model swap")
 	}
+}
+
+// waitForAuditRow polls the async audit writer (it flushes every 500 ms)
+// until a successful row for the node has flushed, returning it by value.
+// One extraction point keeps the nil-handling here — the loop-assign/
+// nil-check idiom reads as possible-nil to staticcheck's flow analysis
+// (SA5011 misfired on it in CI's build).
+func waitForAuditRow(t *testing.T, h *testHarness, nodeID string) audit.Entry {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		entries, err := h.server.AuditRepo().Recent(context.Background(), 10, "")
+		if err != nil {
+			t.Fatalf("audit recent: %v", err)
+		}
+		for i := range entries {
+			if entries[i].NodeID == nodeID && entries[i].StatusCode == 200 {
+				return entries[i]
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("audit row for %s never flushed", nodeID)
+	return audit.Entry{}
 }
 
 func TestSelectNodeForModelSkipsUnservableResourceStates(t *testing.T) {
