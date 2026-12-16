@@ -24,6 +24,7 @@ import (
 	"github.com/google/uuid"
 	"go.nanomsg.org/mangos/v3"
 
+	"github.com/samgw/linguine/internal/affinity"
 	"github.com/samgw/linguine/internal/alias"
 	"github.com/samgw/linguine/internal/audit"
 	"github.com/samgw/linguine/internal/auth"
@@ -65,13 +66,10 @@ type Deps struct {
 	// CORSAllowedOrigins lists the browser origins allowed to call /v1
 	// cross-origin; empty allows all origins ("*"). See config.HTTPConfig.
 	CORSAllowedOrigins []string
-	// DefaultTPS is the assumed generation rate (tokens/second) for a
-	// node+model pair with no measured history, feeding the scorer's
-	// WaitTime term. 0 uses the default.
-	DefaultTPS float64
-	// VRAMPenalty is the full-shortfall score penalty for the scorer's VRAM
-	// term. 0 uses the default.
-	VRAMPenalty time.Duration
+	// Scheduling carries the cost-aware scorer's configured knobs (default
+	// throughput, VRAM penalty, session affinity TTL and replay costs).
+	// nil applies the defaults.
+	Scheduling *config.SchedulingConfig
 	// Clock drives the node registry's staleness and claim expiry. Tests
 	// inject a clockwork.FakeClock and advance it; nil uses the real clock.
 	Clock clockwork.Clock
@@ -88,6 +86,7 @@ type Server struct {
 	audit       *audit.Repo
 	db          *sql.DB
 	aliases     *alias.Repo
+	affinity    *affinity.Repo
 	nodes       *nodeRegistry
 	corsOrigins []string
 	sessions    sync.Map // reqID -> chan *protocol.Frame
@@ -128,6 +127,21 @@ func New(deps Deps) *Server {
 	if bodyLimit == 0 {
 		bodyLimit = defaultBodyLimit
 	}
+	var sched schedulingSettings
+	if deps.Scheduling != nil {
+		sched = schedulingSettings{
+			defaultTps:  deps.Scheduling.DefaultTPS,
+			vramPenalty: deps.Scheduling.VRAMPenalty.D(),
+			replayCost:  deps.Scheduling.ReplayCost.D(),
+			sessionTTL:  deps.Scheduling.SessionTTL.D(),
+		}
+		if len(deps.Scheduling.ReplayCosts) > 0 {
+			sched.replayCosts = make(map[string]time.Duration, len(deps.Scheduling.ReplayCosts))
+			for m, v := range deps.Scheduling.ReplayCosts {
+				sched.replayCosts[m] = v.D()
+			}
+		}
+	}
 	app := fiber.New(fiber.Config{BodyLimit: bodyLimit})
 	s := &Server{
 		nng:               deps.NNG,
@@ -137,8 +151,9 @@ func New(deps Deps) *Server {
 		audit:             deps.Audit,
 		db:                deps.DB,
 		aliases:           deps.Aliases,
+		affinity:          affinity.NewRepo(clk, deps.DB, sched.sessionTTL),
 		corsOrigins:       deps.CORSAllowedOrigins,
-		nodes:             newNodeRegistryWithClock(clk, stale, deps.DB, deps.DefaultTPS, deps.VRAMPenalty),
+		nodes:             newNodeRegistryWithClock(clk, stale, deps.DB, sched),
 		app:               app,
 		httpListen:        deps.HTTPListen,
 		tls:               deps.TLS,
@@ -481,21 +496,18 @@ func (s *Server) handleHeartbeat(pipe mesh.PipeID, env *protocol.Envelope) {
 		return
 	}
 	s.nodes.upsert(&nodeEntry{
-		id:                  enr.NodeName,
-		tokenID:             enr.ID,
-		pipe:                pipe,
-		connectionState:     hb.ConnectionState,
-		activeModel:         hb.ActiveModel,
-		catalog:             hb.Catalog,
-		resources:           hb.Resources,
-		vramTotalMB:         hb.VRAMTotalMB,
-		vramFreeMB:          hb.VRAMFreeMB,
-		activeRequests:      hb.ActiveRequests,
-		queuedTokens:        hb.QueuedTokens,
-		activeConversations: hb.ActiveConversations,
-		cachedTokens:        hb.CachedTokens,
-		pinnedSessions:      hb.PinnedSessions,
-		lastSeen:            s.nodes.clk.Now(),
+		id:              enr.NodeName,
+		tokenID:         enr.ID,
+		pipe:            pipe,
+		connectionState: hb.ConnectionState,
+		activeModel:     hb.ActiveModel,
+		catalog:         hb.Catalog,
+		resources:       hb.Resources,
+		vramTotalMB:     hb.VRAMTotalMB,
+		vramFreeMB:      hb.VRAMFreeMB,
+		activeRequests:  hb.ActiveRequests,
+		queuedTokens:    hb.QueuedTokens,
+		lastSeen:        s.nodes.clk.Now(),
 	})
 	s.sendAck(pipe, &protocol.HeartbeatAck{OK: true, NodeID: enr.NodeName})
 }
@@ -539,7 +551,24 @@ func (s *Server) handleIngress(path string) func(fiber.Ctx) error {
 			model = target
 			body = protocol.RewriteModel(body, target)
 		}
-		decision, ok := s.nodes.selectNodeForModel(model)
+		// Session affinity (chat bodies with messages only): a conversation's
+		// follow-up turns hint their previous node, whose prompt cache likely
+		// still holds the KV — the scorer subtracts the replay cost there, so
+		// the session stays pinned until the node's queue wait outgrows it.
+		sid := ""
+		var hint *sessionHint
+		if path == protocol.IngressChatCompletions && model != "" && s.affinity != nil {
+			sid = affinity.SessionID(ak.ID, model, body)
+			if sid != "" {
+				if row, ok := s.affinity.Lookup(sid); ok {
+					hint = &sessionHint{
+						nodeID:   row.NodeID,
+						replayMs: float64(s.nodes.replayFor(model).Milliseconds()),
+					}
+				}
+			}
+		}
+		decision, ok := s.nodes.selectNodeForModel(model, hint)
 		if !ok {
 			// A targeted request that no node claims gets a specific message so
 			// clients can tell a missing model apart from an empty fleet.
@@ -557,6 +586,12 @@ func (s *Server) handleIngress(path string) func(fiber.Ctx) error {
 			return c.Status(fiber.StatusServiceUnavailable).JSON(fiber.Map{"error": fiber.Map{"message": message}})
 		}
 		node := decision.node
+		if sid != "" {
+			// Pin (or move) the session to the node actually chosen — the
+			// pinned node when the replay credit kept it competitive, else
+			// the winner (affinity broke under load, or the node died).
+			s.affinity.Pin(sid, node.id, model)
+		}
 		reqID := uuid.NewString()
 		ch := make(chan *protocol.Frame, sessionBufferSize)
 		s.sessions.Store(reqID, ch)

@@ -6,9 +6,9 @@
 // in sync with the implemented migrations in internal/store/migrations/*.sql.
 // Phase 0 implemented auth + node inventory; Phase 1a adds the node model
 // catalog and request audit log; migration 008 adds the metrics aggregation
-// indexes over the audit log. Swap logs, sessions, KV-cache stats and
-// capability profiles arrive in later phases and are added here when their
-// migrations land.
+// indexes over the audit log; migration 010 adds session affinity. Swap logs,
+// KV-cache stats and capability profiles arrive in later phases and are added
+// here when their migrations land.
 // ============================================================================
 
 Project linguine {
@@ -124,6 +124,24 @@ Table request_audit_logs {
   }
 
   Note: 'Audit and usage history for dashboard charts and rate limiting. Written async so the /v1 hot path never blocks on SQLite. The admin metrics page aggregates over these rows (per model, node and day, including realised tokens-per-second derived from completion_tokens and duration minus TTFT); a background pruner deletes rows older than the configured retention window.'
+}
+
+// ----------------------------------------------------------------------------
+// Session affinity
+// ----------------------------------------------------------------------------
+
+Table sessions {
+  session_id text [pk, not null, note: 'Router-computed hash of (authenticated key id, model, conversation prefix) — stable across a conversation\'s turns, no client cooperation needed']
+  node_id    text [not null, note: 'Node NAME the conversation last landed on; deliberately not a foreign key — affinity to a vanished node is handled by lookup-then-health-check']
+  model      text [not null, note: 'Resolved (post-alias) model the session was pinned under']
+  last_seen  datetime [not null, default: `CURRENT_TIMESTAMP`]
+  expires_at datetime [not null, note: 'Affinity dies after the configured idle TTL; expired rows are cleaned opportunistically at lookup']
+
+  indexes {
+    (expires_at)
+  }
+
+  Note: 'Router-side session→node memory for KV-cache affinity: a follow-up turn pins to the session\'s node while it is healthy, and the scorer subtracts the conversation\'s replay-cost estimate there (the engine\'s prompt cache likely still holds the prefix) — affinity breaks under load exactly when the pinned node\'s wait exceeds the replay cost. Survives router restarts (WAL); lives in the same database as the audit log.'
 }
 
 Table admin_audit_logs {

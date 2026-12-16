@@ -175,6 +175,31 @@ func vramPenaltyMs(declaredVRAMMB, freeVRAMMB uint64, weight time.Duration) floa
 	return float64(weight.Milliseconds()) * shortfall
 }
 
+// schedulingSettings bundles the scorer's configured knobs. Zero values
+// apply the package defaults, so a programmatically built registry (tests)
+// behaves like a configured one.
+type schedulingSettings struct {
+	defaultTps  float64
+	vramPenalty time.Duration
+	// replayCost is the CacheAffinity credit a session's pinned node earns;
+	// replayCosts override it per model.
+	replayCost  time.Duration
+	replayCosts map[string]time.Duration
+	// sessionTTL is how long a conversation's affinity holds after its
+	// last request.
+	sessionTTL time.Duration
+}
+
+// sessionHint carries a session's affinity into selection: the node the
+// conversation last landed on, and the replay-cost credit its prompt cache
+// earns there. The credit makes the pinned node competitive while its queue
+// wait is cheaper than re-prefilling the conversation elsewhere — affinity
+// breaks under load exactly when that stops holding.
+type sessionHint struct {
+	nodeID   string
+	replayMs float64
+}
+
 // dispatchDecision is the scorer's outcome: the chosen node, whether the
 // model needs activating there (a swap), and the winning score breakdown
 // for observability.

@@ -175,6 +175,13 @@ default_tps = 35.0                   # assumed generation rate (tok/s) for a
                                      # complete
 vram_penalty = "2s"                  # score penalty at full VRAM shortfall
                                      # (scaled by how much the node is short)
+session_ttl = "30m"                  # how long a conversation's affinity
+                                     # holds after its last request
+replay_cost = "1s"                   # cache-affinity credit: the estimated
+                                     # cost of re-prefilling a conversation
+                                     # on a node that doesn't hold its KV
+# [scheduling.replay_costs]          # per-model overrides of replay_cost
+# "qwen4-35b-a3b" = "3s"
 ```
 
 When the dashboard sits behind a reverse proxy, set `admin.trust_proxy = true`
@@ -630,6 +637,22 @@ from real traffic (the router measures each node's tokens/second from the
 audit log; the worker reports its average activation time) — set
 `swap_penalty_override` on a `[[resources]]` entry to pin a swap cost
 manually. Untargeted requests fall back to least-connections.
+
+### Session affinity
+
+A chat conversation's turns carry no session id, but they are recognisable:
+the router hashes the authenticated key, the model and the conversation's
+first message into a session id — no client cooperation needed. A turn
+already seen for that session pins to the node that served it (that node's
+engine prompt cache likely still holds the conversation's KV; serving it
+elsewhere pays a re-prefill, priced as `replay_cost` with per-model
+overrides under `scheduling.replay_costs`). Affinity is not sticky at any
+price: when the pinned node's queue wait outgrows the replay cost — or the
+device died or went stale — the scorer picks the cheapest node and the
+session moves. Affinity survives router restarts (it lives in the same
+SQLite database as the audit log) and expires after `session_ttl` idle.
+Non-chat traffic (audio, embeddings, model-less requests) carries no
+session and routes purely on cost.
 
 To retire a worker, stop the daemon and revoke its enrollment token:
 

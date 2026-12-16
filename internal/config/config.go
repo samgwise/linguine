@@ -125,6 +125,8 @@ func defaultRouterConfig() *RouterConfig {
 		Scheduling: SchedulingConfig{
 			DefaultTPS:  35.0,
 			VRAMPenalty: Duration(2 * time.Second),
+			SessionTTL:  Duration(30 * time.Minute),
+			ReplayCost:  Duration(1 * time.Second),
 		},
 	}
 }
@@ -157,6 +159,20 @@ func (c *RouterConfig) Validate() error {
 	}
 	if c.Scheduling.VRAMPenalty < 0 {
 		return errors.New("config: scheduling.vram_penalty must not be negative")
+	}
+	if c.Scheduling.SessionTTL < 0 {
+		return errors.New("config: scheduling.session_ttl must not be negative")
+	}
+	if c.Scheduling.ReplayCost < 0 {
+		return errors.New("config: scheduling.replay_cost must not be negative")
+	}
+	for m, v := range c.Scheduling.ReplayCosts {
+		if v < 0 {
+			return fmt.Errorf("config: scheduling.replay_costs[%q] must not be negative", m)
+		}
+		if m == "" {
+			return errors.New("config: scheduling.replay_costs entries need a model name")
+		}
 	}
 	if c.HTTP.TLS.Enabled {
 		if c.HTTP.TLS.CertFile == "" || c.HTTP.TLS.KeyFile == "" {
@@ -214,6 +230,8 @@ func applyRouterEnv(c *RouterConfig) {
 	envDuration("LINGUINE_ROUTER_AUDIT_PRUNE_INTERVAL", &c.Audit.PruneInterval)
 	envFloat("LINGUINE_ROUTER_SCHEDULING_DEFAULT_TPS", &c.Scheduling.DefaultTPS)
 	envDuration("LINGUINE_ROUTER_SCHEDULING_VRAM_PENALTY", &c.Scheduling.VRAMPenalty)
+	envDuration("LINGUINE_ROUTER_SCHEDULING_SESSION_TTL", &c.Scheduling.SessionTTL)
+	envDuration("LINGUINE_ROUTER_SCHEDULING_REPLAY_COST", &c.Scheduling.ReplayCost)
 }
 
 // WorkerRouterConfig is the worker's view of the central router.
@@ -383,6 +401,18 @@ type SchedulingConfig struct {
 	// shortfall ratio, so a node with headroom pays nothing and the term
 	// only separates otherwise-close candidates. Zero disables the term.
 	VRAMPenalty Duration `toml:"vram_penalty"`
+	// SessionTTL is how long a conversation's affinity (its pinned node)
+	// holds after its last request. Zero applies the default.
+	SessionTTL Duration `toml:"session_ttl"`
+	// ReplayCost is the CacheAffinity estimate: how much score credit a
+	// session's pinned node earns because its prompt cache likely still
+	// holds the conversation's KV (re-prefilling it elsewhere costs this).
+	// A pinned node whose queue wait exceeds the credit loses the session —
+	// affinity breaks under load. Zero applies the default.
+	ReplayCost Duration `toml:"replay_cost"`
+	// ReplayCosts are per-model ReplayCost overrides, for models whose
+	// prompt-replay cost is known to differ (e.g. very long system prompts).
+	ReplayCosts map[string]Duration `toml:"replay_costs"`
 }
 
 // WorkerConfig is the worker daemon's configuration.

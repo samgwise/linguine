@@ -76,9 +76,8 @@ type ResourceEntry struct {
 // node along with the NNG pipe id it arrived on.
 //
 // Telemetry fields (Catalog, VRAM, ActiveRequests, QueuedTokens) are
-// populated from Phase 1a/1b. The KV-cache fields (ActiveConversations,
-// CachedTokens, PinnedSessions) are carried from Phase 1a but stay zero/nil
-// until Phase 2 session affinity activates them.
+// populated from Phase 1a/1b. KV-cache state (per-session residency) is not
+// reported by workers — the router's session-affinity table proxies for it.
 type Heartbeat struct {
 	NodeID          string          `json:"node_id"`
 	EnrollmentToken string          `json:"enrollment_token"`
@@ -92,10 +91,7 @@ type Heartbeat struct {
 	// QueuedTokens is the worker's estimate of outstanding generation work:
 	// the sum of in-flight dispatches' remaining-token estimates. The
 	// scheduler's WaitTime term divides it by the node's measured throughput.
-	QueuedTokens        int      `json:"queued_tokens,omitempty"`
-	ActiveConversations int      `json:"active_conversations,omitempty"` // Phase 2: zero in 1a
-	CachedTokens        int      `json:"cached_tokens,omitempty"`        // Phase 2: zero in 1a
-	PinnedSessions      []string `json:"pinned_sessions,omitempty"`      // Phase 2: nil in 1a
+	QueuedTokens int `json:"queued_tokens,omitempty"`
 }
 
 // HeartbeatAck is the router's reply to a heartbeat, sent on the same pipe the

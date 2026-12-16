@@ -157,30 +157,14 @@ func TestHeartbeatResourcesOmitWhenEmpty(t *testing.T) {
 	}
 }
 
-func TestHeartbeatPhase2FieldsOmitEmpty(t *testing.T) {
-	// When unset, the Phase 2 KV-cache fields must serialise away (omitempty)
-	// and decode as zero values, so a Phase 1a heartbeat is identical to the
-	// old shape on the wire.
-	hb := Heartbeat{
-		NodeID:          "node-x",
-		EnrollmentToken: "tok",
-		ActiveModel:     "llama-3.1-8b-instruct",
-	}
+func TestHeartbeatQueuedTokensOmitEmpty(t *testing.T) {
+	// An idle worker must not put a queued_tokens field on the wire at all.
+	hb := Heartbeat{NodeID: "node-x", EnrollmentToken: "tok"}
 	data, err := json.Marshal(hb)
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
 	}
-	var got Heartbeat
-	if err := json.Unmarshal(data, &got); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-	if got.ActiveConversations != 0 {
-		t.Errorf("active_conversations: got %d want 0", got.ActiveConversations)
-	}
-	if got.CachedTokens != 0 {
-		t.Errorf("cached_tokens: got %d want 0", got.CachedTokens)
-	}
-	if got.PinnedSessions != nil {
-		t.Errorf("pinned_sessions: got %v want nil", got.PinnedSessions)
+	if strings.Contains(string(data), "queued_tokens") {
+		t.Errorf("empty queued_tokens should be omitted: %s", data)
 	}
 }

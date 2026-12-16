@@ -22,8 +22,8 @@ func newTestRegistry(t *testing.T, staleAfter time.Duration) *nodeRegistry {
 	}
 	t.Cleanup(func() { _ = s.Close() })
 	// Fake clock: staleness windows are walked with Advance, not sleeps.
-	// The scorer's cost defaults apply (0 = package defaults).
-	return newNodeRegistryWithClock(clockwork.NewFakeClock(), staleAfter, s.DB(), 0, 0)
+	// The scorer's cost defaults apply (zero settings = package defaults).
+	return newNodeRegistryWithClock(clockwork.NewFakeClock(), staleAfter, s.DB(), schedulingSettings{})
 }
 
 // insertEnrollmentToken inserts a node_enrollment_tokens row so the
@@ -213,7 +213,7 @@ func TestSelectNodeForModelPicksServingNode(t *testing.T) {
 		catalog: []protocol.CatalogEntry{{Name: "whisper-large-v3", Provider: "whisper"}},
 	})
 
-	got, ok := r.selectNodeForModel("whisper-large-v3")
+	got, ok := r.selectNodeForModel("whisper-large-v3", nil)
 	if !ok {
 		t.Fatal("expected a node, got none")
 	}
@@ -236,7 +236,7 @@ func TestSelectNodeForModelLessQueuedWins(t *testing.T) {
 		catalog: []protocol.CatalogEntry{{Name: "llama-3.1-8b", Provider: "ollama"}},
 	})
 
-	got, ok := r.selectNodeForModel("llama-3.1-8b")
+	got, ok := r.selectNodeForModel("llama-3.1-8b", nil)
 	if !ok {
 		t.Fatal("expected a node, got none")
 	}
@@ -260,7 +260,7 @@ func TestSelectNodeForModelSkipsStale(t *testing.T) {
 
 	// The only whisper-serving node is stale; the fresh node doesn't claim
 	// the model, so the request must fail selection rather than misroute.
-	if _, ok := r.selectNodeForModel("whisper-large-v3"); ok {
+	if _, ok := r.selectNodeForModel("whisper-large-v3", nil); ok {
 		t.Error("expected no node for a model whose only serving node is stale")
 	}
 }
@@ -271,12 +271,12 @@ func TestSelectNodeForModelNoNodeServes(t *testing.T) {
 		id: "a", pipe: 1, lastSeen: time.Now(),
 		catalog: []protocol.CatalogEntry{{Name: "llama-3.1-8b", Provider: "ollama"}},
 	})
-	if _, ok := r.selectNodeForModel("gpt-4o"); ok {
+	if _, ok := r.selectNodeForModel("gpt-4o", nil); ok {
 		t.Error("expected no node for an unclaimed model")
 	}
 	// A node advertising no catalog at all is never model-targeted.
 	r.upsert(&nodeEntry{id: "no-catalog", pipe: 2, lastSeen: time.Now()})
-	if _, ok := r.selectNodeForModel("anything"); ok {
+	if _, ok := r.selectNodeForModel("anything", nil); ok {
 		t.Error("expected no node for a model with no catalog claim anywhere")
 	}
 }
@@ -293,7 +293,7 @@ func TestSelectNodeForModelEmptyFallsBackToLeastConnections(t *testing.T) {
 		catalog: []protocol.CatalogEntry{{Name: "mistral-7b", Provider: "ollama"}},
 	})
 
-	got, ok := r.selectNodeForModel("")
+	got, ok := r.selectNodeForModel("", nil)
 	if !ok {
 		t.Fatal("expected a node, got none")
 	}

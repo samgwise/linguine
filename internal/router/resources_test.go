@@ -169,7 +169,7 @@ func TestSelectNodeForModelPrefersHotOverCold(t *testing.T) {
 		id: "node-cold", pipe: 2, activeRequests: 0, lastSeen: now,
 		resources: []protocol.ResourceEntry{{Name: "cold", State: "cold", Models: []string{"big-moe"}}},
 	})
-	got, ok := r.selectNodeForModel("big-moe")
+	got, ok := r.selectNodeForModel("big-moe", nil)
 	if !ok || got.node.id != "node-hot" {
 		t.Errorf("selected: got %v/%v want node-hot (idle resident beats idle cold)", got, ok)
 	}
@@ -183,7 +183,7 @@ func TestSelectNodeForModelPrefersHotOverCold(t *testing.T) {
 		catalog:   []protocol.CatalogEntry{{Name: "big-moe", Provider: "moe"}},
 		resources: []protocol.ResourceEntry{{Name: "hot", State: "ready", Models: []string{"big-moe"}}},
 	})
-	got, ok = r.selectNodeForModel("big-moe")
+	got, ok = r.selectNodeForModel("big-moe", nil)
 	if !ok || got.node.id != "node-hot" {
 		t.Errorf("selected: got %v/%v want node-hot (9 s wait beats the 15 s swap)", got, ok)
 	}
@@ -207,7 +207,7 @@ func TestSelectNodeForModelBusyHotLosesToIdleCold(t *testing.T) {
 	// 3000 queued tokens at the node's measured 100 tok/s = 30 s of wait,
 	// well past the cold node's 15 s default swap estimate.
 	r.stats.observeTPS("node-hot", "big-moe", 100)
-	got, ok := r.selectNodeForModel("big-moe")
+	got, ok := r.selectNodeForModel("big-moe", nil)
 	if !ok || got.node.id != "node-cold" {
 		t.Errorf("selected: got %v/%v want node-cold (30 s queue wait exceeds the 15 s swap)", got, ok)
 	}
@@ -222,7 +222,7 @@ func TestSelectNodeForModelColdFallback(t *testing.T) {
 			{Name: "whisper", State: "cold", Models: []string{"whisper-large-v3"}},
 		},
 	})
-	got, ok := r.selectNodeForModel("whisper-large-v3")
+	got, ok := r.selectNodeForModel("whisper-large-v3", nil)
 	if !ok || got.node.id != "node-cold" {
 		t.Errorf("selected: got %v/%v want node-cold (cold tier)", got, ok)
 	}
@@ -235,7 +235,7 @@ func TestSelectNodeForModelColdFallback(t *testing.T) {
 			{Name: "whisper", State: "starting", Models: []string{"whisper-large-v3"}, AvgActivationMs: 10000},
 		},
 	})
-	got, ok = r.selectNodeForModel("whisper-large-v3")
+	got, ok = r.selectNodeForModel("whisper-large-v3", nil)
 	if !ok || got.node.id != "node-starting" {
 		t.Errorf("selected: got %v/%v want node-starting (5 s remaining beats the 15 s swap)", got, ok)
 	}
@@ -248,7 +248,7 @@ func TestSelectNodeForModelColdFallback(t *testing.T) {
 			{Name: "whisper", State: "starting", Models: []string{"whisper-large-v3"}, AvgActivationMs: 10000},
 		},
 	})
-	got, ok = r.selectNodeForModel("whisper-large-v3")
+	got, ok = r.selectNodeForModel("whisper-large-v3", nil)
 	if !ok || got.node.id != "node-cold" {
 		t.Errorf("selected: got %v/%v want node-cold (~25 s to join exceeds the 15 s fresh swap)", got, ok)
 	}
@@ -412,7 +412,7 @@ func TestSelectNodeForModelSkipsUnservableResourceStates(t *testing.T) {
 			},
 		})
 	}
-	if _, ok := r.selectNodeForModel("whisper-large-v3"); ok {
+	if _, ok := r.selectNodeForModel("whisper-large-v3", nil); ok {
 		t.Error("no node should be selected when the only claims are unservable resource states")
 	}
 }

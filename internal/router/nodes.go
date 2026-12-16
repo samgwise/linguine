@@ -34,13 +34,10 @@ type nodeEntry struct {
 	resources []protocol.ResourceEntry
 
 	// Volatile telemetry — in-memory only.
-	vramTotalMB         uint64
-	vramFreeMB          uint64
-	activeRequests      int
-	queuedTokens        int      // the worker's outstanding generation-work estimate
-	activeConversations int      // Phase 2: zero in 1a
-	cachedTokens        int      // Phase 2: zero in 1a
-	pinnedSessions      []string // Phase 2: nil in 1a
+	vramTotalMB    uint64
+	vramFreeMB     uint64
+	activeRequests int
+	queuedTokens   int // the worker's outstanding generation-work estimate
 
 	lastSeen      time.Time
 	syncedCatalog []protocol.CatalogEntry // last catalog written to node_model_catalogs
@@ -80,9 +77,9 @@ type nodeRegistry struct {
 	// stats is the measured per-node+model throughput feeding the scorer's
 	// WaitTime term (successful completions, EMA-smoothed).
 	stats *modelStats
-	// vramPenalty is the full-shortfall score penalty for the scorer's VRAM
-	// term (from configuration).
-	vramPenalty time.Duration
+	// sched carries the scorer's configured knobs (default throughput,
+	// VRAM penalty, session replay costs).
+	sched schedulingSettings
 	// clk drives every staleness and expiry comparison: heartbeat freshness,
 	// claim expiry, the offline sweeper, and model listing. Tests inject a
 	// clockwork.FakeClock and advance it, so staleness transitions are
@@ -92,23 +89,28 @@ type nodeRegistry struct {
 
 // newNodeRegistryWithClock builds the registry on the given clock — the real
 // clock in production, a clockwork.FakeClock in tests (advanced to walk
-// staleness windows deterministically). defaultTps is the assumed generation
-// rate for node+model pairs with no measurements and vramPenalty the
-// full-shortfall VRAM penalty (0 applies the package defaults).
-func newNodeRegistryWithClock(clk clockwork.Clock, staleAfter time.Duration, db *sql.DB, defaultTps float64, vramPenalty time.Duration) *nodeRegistry {
-	if vramPenalty == 0 {
-		vramPenalty = 2 * time.Second
-	}
+// staleness windows deterministically) — with the scorer's configured knobs
+// (zero values apply the package defaults).
+func newNodeRegistryWithClock(clk clockwork.Clock, staleAfter time.Duration, db *sql.DB, sched schedulingSettings) *nodeRegistry {
 	return &nodeRegistry{
-		byID:        make(map[string]*nodeEntry),
-		byPipe:      make(map[mesh.PipeID]*nodeEntry),
-		claims:      make(map[string]*claimEntry),
-		staleAfter:  staleAfter,
-		db:          db,
-		stats:       newModelStats(defaultTps),
-		vramPenalty: vramPenalty,
-		clk:         clk,
+		byID:       make(map[string]*nodeEntry),
+		byPipe:     make(map[mesh.PipeID]*nodeEntry),
+		claims:     make(map[string]*claimEntry),
+		staleAfter: staleAfter,
+		db:         db,
+		stats:      newModelStats(sched.defaultTps),
+		sched:      sched,
+		clk:        clk,
 	}
+}
+
+// replayFor returns the model's session replay-cost estimate: the per-model
+// override when configured, otherwise the default.
+func (r *nodeRegistry) replayFor(model string) time.Duration {
+	if c, ok := r.sched.replayCosts[model]; ok {
+		return c
+	}
+	return r.sched.replayCost
 }
 
 // recordClaim notes a rejected heartbeat so operators can see a worker that
@@ -385,7 +387,7 @@ func resourceStateActivatable(state string) bool {
 // winning breakdown so tuning is evidence-based. An empty model means the
 // request is untargeted and falls back to plain least-connections selection.
 // Returns false when no online node can serve the model.
-func (r *nodeRegistry) selectNodeForModel(model string) (dispatchDecision, bool) {
+func (r *nodeRegistry) selectNodeForModel(model string, hint *sessionHint) (dispatchDecision, bool) {
 	if model == "" {
 		e, ok := r.selectLeastConnections()
 		return dispatchDecision{node: e}, ok
@@ -398,9 +400,16 @@ func (r *nodeRegistry) selectNodeForModel(model string) (dispatchDecision, bool)
 		if now.Sub(e.lastSeen) > r.staleAfter {
 			continue
 		}
-		cost, breakdown, ok := nodeCost(e, model, r.stats, r.vramPenalty)
+		cost, breakdown, ok := nodeCost(e, model, r.stats, r.sched.vramPenalty)
 		if !ok {
 			continue
+		}
+		if hint != nil && e.id == hint.nodeID {
+			// CacheAffinity: the session's pinned node probably still holds
+			// the conversation's prompt cache, so its true cost is reduced
+			// by the replay cost every other node would pay.
+			cost -= hint.replayMs
+			breakdown = fmt.Sprintf("%s − replay=%.0fms (cache affinity)", breakdown, hint.replayMs)
 		}
 		if best.node == nil || cost < best.scoreMs {
 			best = dispatchDecision{node: e, needsSwap: !nodeServes(e.catalog, model), scoreMs: cost, breakdown: breakdown}

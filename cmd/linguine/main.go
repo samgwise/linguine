@@ -152,8 +152,7 @@ func serve(configPath string) error {
 		HTTPListen:         cfg.HTTP.Listen,
 		TLS:                cfg.HTTP.TLS,
 		CORSAllowedOrigins: cfg.HTTP.CORSAllowedOrigins,
-		DefaultTPS:         cfg.Scheduling.DefaultTPS,
-		VRAMPenalty:        cfg.Scheduling.VRAMPenalty.D(),
+		Scheduling:         &cfg.Scheduling,
 	})
 	ln, err := srv.Start(ctx)
 	if err != nil {
