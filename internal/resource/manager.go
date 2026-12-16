@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"slices"
 	"sync"
 	"time"
@@ -18,6 +19,13 @@ const (
 	defaultBackoffInitial = 10 * time.Second
 	defaultBackoffMax     = 5 * time.Minute
 )
+
+// activationEwmaAlpha is how strongly one activation's duration pulls the
+// running average (0.3 ≈ the last ~3 activations dominate). The average —
+// not the most recent value — is the stable cold-start estimate the
+// scheduler's swap-cost term wants: one activation off a cold page cache
+// should not skew routing for hours.
+const activationEwmaAlpha = 0.3
 
 // Config describes one managed resource at registration time.
 type Config struct {
@@ -70,6 +78,10 @@ type Entry struct {
 	Preemptions      int
 	Failures         int
 	LastActivationMs int64
+	// AvgActivationMs is the exponentially weighted average of recent
+	// activation durations — the scheduler's estimate of this resource's
+	// cold-start (swap) cost. Zero until the first activation completes.
+	AvgActivationMs int64
 }
 
 // managed is the Manager's record for one registered resource.
@@ -97,12 +109,14 @@ type managed struct {
 	// Lifecycle counters for observability, carried in heartbeats and the
 	// dashboard: successful activations, evictions initiated by the idle
 	// policy, preemptions of this warm standby by demand, failed
-	// activations, and the most recent activation duration.
+	// activations, the most recent activation duration, and its running
+	// average (the scheduler's swap-cost estimate).
 	activations       int
 	evictions         int
 	preemptions       int
 	failedActivations int
 	lastActivationMs  int64
+	avgActivationMs   float64
 }
 
 // flight tracks one in-flight lifecycle transition. Waiters block on done
@@ -240,6 +254,7 @@ func (m *Manager) Snapshot() []Entry {
 			Preemptions:      r.preemptions,
 			Failures:         r.failedActivations,
 			LastActivationMs: r.lastActivationMs,
+			AvgActivationMs:  int64(math.Round(r.avgActivationMs)),
 		})
 	}
 	return out
@@ -327,7 +342,7 @@ func (m *Manager) Activate(ctx context.Context, name string) error {
 	r.flight = f
 	m.setState(r, StateStarting, "")
 	driver := r.cfg.Driver
-	started := time.Now()
+	started := m.clk.Now()
 	m.mu.Unlock()
 
 	err := driver.Activate(ctx)
@@ -347,12 +362,23 @@ func (m *Manager) Activate(ctx context.Context, name string) error {
 		r.readySince = now
 		r.lastUsed = now
 		r.activations++
-		r.lastActivationMs = m.clk.Now().Sub(started).Milliseconds()
+		r.lastActivationMs = now.Sub(started).Milliseconds()
+		r.avgActivationMs = activationEwma(r.avgActivationMs, r.lastActivationMs)
 		m.setState(r, StateReady, "")
 	}
 	m.mu.Unlock()
 	close(f.done)
 	return f.err
+}
+
+// activationEwma blends one measured activation duration (ms) into the
+// running average. The first activation seeds the average directly; after
+// that each measurement pulls it by activationEwmaAlpha of the gap.
+func activationEwma(prev float64, ms int64) float64 {
+	if prev <= 0 {
+		return float64(ms)
+	}
+	return prev + activationEwmaAlpha*(float64(ms)-prev)
 }
 
 // conflictingActive returns the name of a resource this one conflicts with

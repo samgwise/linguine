@@ -29,6 +29,7 @@ type ResourceView struct {
 	Preemptions      int
 	Failures         int
 	LastActivationMs int64
+	AvgActivationMs  int64
 }
 
 // NodeView is a public, read-only view of a connected worker for the admin

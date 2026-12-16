@@ -536,9 +536,9 @@ const nodeDetailSource = `{{define "content"}}
 <p class="muted">No managed resources advertised.</p>
 {{- end}}
 {{- if .N.Resources}}
-<table><thead><tr><th>Resource</th><th>State</th><th>Provider</th><th>Models</th><th>Activations</th><th>Evictions</th><th>Preemptions</th><th>Failures</th><th>Last activation</th><th>Detail</th></tr></thead><tbody>
+<table><thead><tr><th>Resource</th><th>State</th><th>Provider</th><th>Models</th><th>Activations</th><th>Evictions</th><th>Preemptions</th><th>Failures</th><th>Activation last / avg</th><th>Detail</th></tr></thead><tbody>
 {{range .N.Resources}}
-<tr><td>{{.Name}}</td><td><span class="status {{.State}}">{{.State}}{{if .Warm}} · warm{{end}}</span></td><td>{{.Provider | orDash}}</td><td>{{range $j, $m := .Models}}{{if $j}}, {{end}}{{$m.Name}}{{if $m.Raw}} <span class="alias-chip" title="alias for {{$m.Raw}}">alias</span>{{end}}{{end}}</td><td>{{.Activations}}</td><td>{{.Evictions}}</td><td>{{.Preemptions}}</td><td>{{.Failures}}</td><td>{{if .LastActivationMs}}{{.LastActivationMs}} ms{{else}}—{{end}}</td><td>{{.Detail | orDash}}</td></tr>
+<tr><td>{{.Name}}</td><td><span class="status {{.State}}">{{.State}}{{if .Warm}} · warm{{end}}</span></td><td>{{.Provider | orDash}}</td><td>{{range $j, $m := .Models}}{{if $j}}, {{end}}{{$m.Name}}{{if $m.Raw}} <span class="alias-chip" title="alias for {{$m.Raw}}">alias</span>{{end}}{{end}}</td><td>{{.Activations}}</td><td>{{.Evictions}}</td><td>{{.Preemptions}}</td><td>{{.Failures}}</td><td>{{if .LastActivationMs}}{{.LastActivationMs}} ms{{else}}—{{end}}{{if .AvgActivationMs}} <span class="muted">avg {{.AvgActivationMs}} ms</span>{{end}}</td><td>{{.Detail | orDash}}</td></tr>
 {{- end}}
 </tbody></table>
 {{- end}}</div>

@@ -57,6 +57,10 @@ type ResourceEntry struct {
 	Preemptions      int   `json:"preemptions,omitempty"`
 	Failures         int   `json:"failures,omitempty"`
 	LastActivationMs int64 `json:"last_activation_ms,omitempty"`
+	// AvgActivationMs is the running average of recent activation durations
+	// — the node's own estimate of its cold-start (swap) cost, for the
+	// scheduler's cost term.
+	AvgActivationMs int64 `json:"avg_activation_ms,omitempty"`
 }
 
 // Heartbeat is the control payload a worker sends to the router to announce

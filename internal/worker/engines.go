@@ -136,6 +136,7 @@ func (r *EngineRegistry) ResourceEntries() []protocol.ResourceEntry {
 			Preemptions:      e.Preemptions,
 			Failures:         e.Failures,
 			LastActivationMs: e.LastActivationMs,
+			AvgActivationMs:  e.AvgActivationMs,
 		}
 		for i := range r.engines {
 			eng := &r.engines[i]

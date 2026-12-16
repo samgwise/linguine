@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
+
+	"github.com/jonboulle/clockwork"
 )
 
 // fakeDriver is a configurable Driver for tests.
@@ -12,9 +15,18 @@ type fakeDriver struct {
 	deactivateErr error
 	inspectState  State
 	inspectErr    error
+	// onActivate, when set, runs inside Activate before returning — a hook
+	// for test timing, e.g. advancing the manager's fake clock mid-activation
+	// so the measured activation duration is deterministic.
+	onActivate func()
 }
 
-func (f *fakeDriver) Activate(ctx context.Context) error   { return f.activateErr }
+func (f *fakeDriver) Activate(ctx context.Context) error {
+	if f.onActivate != nil {
+		f.onActivate()
+	}
+	return f.activateErr
+}
 func (f *fakeDriver) Deactivate(ctx context.Context) error { return f.deactivateErr }
 func (f *fakeDriver) Inspect(ctx context.Context) (State, error) {
 	return f.inspectState, f.inspectErr
@@ -118,6 +130,42 @@ func TestManagerRegisterRejectsInvalidConfigs(t *testing.T) {
 	}
 	if err := m.Register(context.Background(), Config{Name: "x", Driver: Unmanaged{}}); err == nil {
 		t.Errorf("duplicate name: want error")
+	}
+}
+
+func TestActivationEwmaTracksAverageDuration(t *testing.T) {
+	ctx := context.Background()
+	clk := clockwork.NewFakeClock()
+	m := NewManagerWithClock(clk)
+	var step time.Duration
+	// The driver walks the manager's fake clock during activation, so the
+	// measured duration is exactly the step.
+	d := &fakeDriver{inspectState: StateCold, onActivate: func() { clk.Advance(step) }}
+	if err := m.Register(ctx, Config{Name: "r", Driver: d}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	// The first activation seeds the average with its own duration.
+	step = 500 * time.Millisecond
+	if err := m.Activate(ctx, "r"); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	snap := m.Snapshot()
+	if snap[0].LastActivationMs != 500 || snap[0].AvgActivationMs != 500 {
+		t.Errorf("first activation: last/avg %d/%d, want 500/500", snap[0].LastActivationMs, snap[0].AvgActivationMs)
+	}
+
+	// A faster second activation blends into the average: 0.7*500 + 0.3*250.
+	step = 250 * time.Millisecond
+	if err := m.Deactivate(ctx, "r"); err != nil {
+		t.Fatalf("deactivate: %v", err)
+	}
+	if err := m.Activate(ctx, "r"); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	snap = m.Snapshot()
+	if snap[0].LastActivationMs != 250 || snap[0].AvgActivationMs != 425 {
+		t.Errorf("blended average: last/avg %d/%d, want 250/425", snap[0].LastActivationMs, snap[0].AvgActivationMs)
 	}
 }
 

@@ -498,6 +498,7 @@ func resourceViews(entries []protocol.ResourceEntry) []fleet.ResourceView {
 			Preemptions:      r.Preemptions,
 			Failures:         r.Failures,
 			LastActivationMs: r.LastActivationMs,
+			AvgActivationMs:  r.AvgActivationMs,
 		})
 	}
 	return out
